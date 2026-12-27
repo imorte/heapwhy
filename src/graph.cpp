@@ -195,6 +195,17 @@ void Graph::build() {
       point(word, 0, Strength::Guess, out);
     }
   };
+  // A mapping can hold parts of the heap next to a stack or other memory. Blocks
+  // are not roots, so pointers in them must not count as such.
+  auto outside_heap = [&](uint64_t lo, uint64_t hi, auto&& scan) {
+    auto it = std::upper_bound(heap_.ranges.begin(), heap_.ranges.end(), lo,
+                               [](uint64_t a, const HeapRange& r) { return a < r.hi; });
+    for (; it != heap_.ranges.end() && it->lo < hi; ++it) {
+      if (lo < it->lo) scan(lo, it->lo);
+      lo = it->hi;
+    }
+    if (lo < hi) scan(lo, hi);
+  };
   auto scan_object = [&](uint64_t addr, TypeId type, std::vector<Edge>* out) {
     for (const Slot& s : typing_.slots(type))
       if (auto word = core_.read<uint64_t>(addr + s.offset)) point(*word, s.label, s.strength, out);
@@ -236,7 +247,14 @@ void Graph::build() {
     if (const Segment* s = core_.find(t.sp)) {
       is_stack[static_cast<size_t>(s - core_.segments().data())] = true;
       uint64_t red_zone = 128;  // x86-64 functions may use memory below sp
-      scan_words(std::max(s->lo, t.sp - red_zone), s->data_hi, &edges);
+      uint64_t lo = std::max(s->lo, t.sp - red_zone);
+      if (int64_t b = heap_.find(t.sp); b >= 0) {
+        // The program allocated this stack itself, as coroutine libraries do.
+        const HeapBlock& block = heap_.blocks[static_cast<size_t>(b)];
+        scan_words(std::max(lo, block.addr), block.addr + block.size, &edges);
+      } else {
+        outside_heap(lo, s->data_hi, [&](uint64_t from, uint64_t to) { scan_words(from, to, &edges); });
+      }
     }
     add_root(Root::Kind::Stack, "stack of " + who, std::move(edges));
   }
@@ -248,22 +266,17 @@ void Graph::build() {
     if (!mem) continue;
     std::string module = debug_.module_name(s.lo);
     std::vector<Edge> memory;
-    for (uint64_t at = s.lo; at + 8 <= s.data_hi; at += 8) {
-      if (heap_.owns(at)) {
-        // Jump over allocator memory instead of testing each word in it.
-        auto it = std::upper_bound(heap_.ranges.begin(), heap_.ranges.end(), at,
-                                   [](uint64_t a, const HeapRange& r) { return a < r.lo; });
-        at = std::prev(it)->hi - 8;
-        continue;
+    outside_heap(s.lo, s.data_hi, [&](uint64_t lo, uint64_t hi) {
+      for (uint64_t at = lo; at + 8 <= hi; at += 8) {
+        uint64_t word;
+        std::memcpy(&word, mem + (at - s.lo), 8);
+        int64_t b = heap_.find(word);
+        if (b < 0 || is_covered(at)) continue;
+        Edge e{static_cast<uint32_t>(b), 0, Strength::Guess};
+        if (module.empty()) memory.push_back(e);
+        else module_data[module].push_back(e);
       }
-      uint64_t word;
-      std::memcpy(&word, mem + (at - s.lo), 8);
-      int64_t b = heap_.find(word);
-      if (b < 0 || is_covered(at)) continue;
-      Edge e{static_cast<uint32_t>(b), 0, Strength::Guess};
-      if (module.empty()) memory.push_back(e);
-      else module_data[module].push_back(e);
-    }
+    });
     char where[64];
     std::snprintf(where, sizeof where, "memory at 0x%llx", static_cast<unsigned long long>(s.lo));
     add_root(Root::Kind::Memory, where, std::move(memory));

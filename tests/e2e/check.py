@@ -84,6 +84,11 @@ class Snapshot:
         """By definition: what becomes unreachable without the node."""
         return sum(self.sizes[v] for v in self.all_reachable() - self.reach(without=node))
 
+    def leaked(self):
+        """The names of all blocks that nothing keeps alive."""
+        root = self.names.index("(unreachable)")
+        return collections.Counter(self.names[v] for v in self.reach() - self.reach(without=root) - {root})
+
     def all_reachable(self):
         if not hasattr(self, "_all"):
             self._all = self.reach()
@@ -155,9 +160,12 @@ def check_layouts(cfg, heapwhy, keep, round):
     exe, core = build(cfg, tmp, "layouts")
     snap_path = os.path.join(tmp, "layouts.heapsnapshot")
     run([heapwhy, "export", "--exe", exe, core, snap_path])
-    counts = collections.Counter(Snapshot(snap_path).names)
-    return name, [f"{t}: {counts[t]} blocks instead of {want}" for t, want in EXPECTED_LAYOUTS.items()
-                  if counts[t] != want]
+    s = Snapshot(snap_path)
+    counts, leaks = collections.Counter(s.names), s.leaked()
+    problems = [f"{t}: {counts[t]} blocks instead of {want}" for t, want in EXPECTED_LAYOUTS.items() if counts[t] != want]
+    if leaks.total() != 2:
+        problems.append(f"{leaks.total()} leaked blocks instead of 2: {dict(leaks)}")
+    return name, problems
 
 
 def check(cfg, heapwhy, keep, round):
@@ -188,11 +196,9 @@ def check(cfg, heapwhy, keep, round):
     if counts["Temp"] or counts["Temp[]"]:
         problems.append(f"{counts['Temp']} freed Temp objects are shown as live")
 
-    leaked = s.names.index("(unreachable)")
-    lost = s.reach() - s.reach(without=leaked) - {leaked}
-    leaks = collections.Counter(s.names[v] for v in lost)
-    if tracked and (len(lost) != LEAKED):
-        problems.append(f"{len(lost)} leaked blocks instead of {LEAKED}: {leaks.most_common(4)}")
+    leaks = s.leaked()
+    if tracked and leaks.total() != LEAKED:
+        problems.append(f"{leaks.total()} leaked blocks instead of {LEAKED}: {leaks.most_common(4)}")
 
     # Retained sizes: the ones heapwhy prints against the definition.
     def retained(var):
