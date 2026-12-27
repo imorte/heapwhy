@@ -1,25 +1,37 @@
 # heapwhy
 
-**What is on your C++ heap, and what keeps it there.**
+C++ heap snapshots from Linux core dumps.
 
-Heap profilers tell you where memory was *allocated*. heapwhy tells you what it
-*is* and who *holds* it, the way the Chrome DevTools heap snapshot does for
-JavaScript or Eclipse MAT does for Java. It reads a core dump and recovers the
-C++ type of every heap block, the references between them, and how much memory
-each object keeps alive.
+heapwhy reads a core dump, works out the type of every heap block and which
+blocks point to which, and shows where the memory went and what is holding it.
+You can read the result in the terminal or open it in the Memory tab of Chrome
+DevTools:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/devtools-dark.png">
+  <img src="docs/devtools-light.png" alt="A C++ heap in Chrome DevTools: an Order array is selected, and the Retainers pane shows it is held by history in Session, which is held by sessions in the local variable service in main">
+</picture>
+
+This is [examples/orders.cpp](examples/orders.cpp), a server that never removes
+old sessions. A leak checker won't help here because every block is still
+reachable. The Retainers pane shows the path to the selected `Order` array: it is
+the `history` of a `Session`, which sits in `service.sessions` in `main`.
+
+The same dump in the terminal:
 
 ```
 $ heapwhy report core.4711
 Heap
      32.1 MB  live, in 80,204 blocks
       1.4 MB  malloc headers, padding and tags
-      1.4 MB  freed, but kept by the allocator
+    850.9 KB  freed, but kept by the allocator
      11.0 MB  of the live bytes are unused vector capacity
 
 Biggest types
         size       blocks   retained  type
      29.3 MB       20,000    29.3 MB  Order[]
       1.4 MB       20,000    31.3 MB  std::_Sp_counted_ptr_inplace<Session>
+    625.0 KB       20,000    31.9 MB  std::_Hash_node<std::pair<int const, std::shared_ptr<Session>>, false>
     ...
 
 Who keeps memory alive
@@ -27,122 +39,119 @@ Who keeps memory alive
      31.9 MB  99.2%    20,000 x std::_Hash_node<std::pair<int const, std::shared_ptr<Session>>, false>  via .sessions
      31.3 MB  97.3%      20,000 x std::_Sp_counted_ptr_inplace<Session>  via .second
      29.3 MB  91.2%        20,000 x Order[]  via .history
+    ...
 
 Unreachable (leaked): 0 B in 0 blocks
 ```
 
-Nothing leaks in this program ([examples/orders.cpp](examples/orders.cpp)), so
-leak checkers are silent. It just never removes old sessions.
+The project is young. It works on 64-bit Linux with glibc malloc, and there is a
+list of [things it can't do yet](#known-problems).
 
-> **Status: early.** Linux only, glibc malloc only. See [Limitations](#limitations).
+## Usage
 
-## Quick start
-
-Build the program with `-g`; optimisation is fine. Then:
+Compile your program with `-g`. Both gcc and clang work, with or without
+optimisation.
 
 ```sh
-heapwhy run ./orders           # runs it with a small LD_PRELOAD library
-gcore -o core $(pgrep orders)  # or let it crash, or send SIGQUIT
+heapwhy run ./orders             # start the program with the runtime preloaded
+gcore -o core $(pgrep orders)    # from another terminal (gcore comes with gdb)
 
-heapwhy report core.4711                         # overview
-heapwhy explain core.4711 Session                # what keeps the Sessions alive?
-heapwhy explain core.4711 0xaaab12f28020         # ... or this one?
-heapwhy export core.4711 orders.heapsnapshot     # open in Chrome DevTools > Memory
+heapwhy report core.4711
+heapwhy explain core.4711 Session              # what holds the Sessions?
+heapwhy explain core.4711 0xaaab12f28020       # what holds this block?
+heapwhy export core.4711 orders.heapsnapshot   # load it in DevTools > Memory
 ```
 
-Core dumps contain everything the process had in memory, secrets included. The
-reports and exported snapshots contain names, sizes and addresses, but never the
-contents of memory.
+The export is an ordinary `.heapsnapshot` file, the same format Chrome uses for
+JavaScript. Chrome doesn't have to be on the Linux machine: copy the file to your
+laptop and open it there.
+
+Core dumps from crashes work too. If the program wasn't started with
+`heapwhy run`, you still get a report, but more blocks will have no type.
+
+A core dump contains everything the process had in memory, including passwords
+and keys. Reports and exported snapshots only contain names, sizes and addresses.
 
 ## Building
 
-Needs CMake, a C++20 compiler and elfutils (`libdw-dev`).
+You need CMake, a C++20 compiler and elfutils 0.189 or newer (`libdw-dev` on
+Debian and Ubuntu).
 
 ```sh
-cmake -S . -B build && cmake --build build && ctest --test-dir build
+cmake -S . -B build && cmake --build build
+ctest --test-dir build
 ```
 
-On macOS, `scripts/dev.sh` runs any command in a Linux container that has
-everything, including a cross compiler and an emulator for the other
-architecture: `scripts/dev.sh cmake -S . -B /build/rel`.
+On a Mac, `scripts/dev.sh <command>` runs a command in a Linux container with
+everything installed.
 
 ## How it works
 
-`malloc` does not know types, and C++ objects without virtual functions carry no
-trace of theirs. heapwhy combines several sources.
+`heapwhy run` preloads a small library that adds 8 bytes to each allocation and
+saves the address of the calling code there. It doesn't unwind the stack or take
+locks. In a tight loop this made a malloc/free pair 7.5 ns slower (10.3 to
+17.9 ns on an Apple M-series core).
 
-**One return address per block.** `libheapwhy_rt.so` appends 8 bytes to each
-allocation and stores the caller's address there. No stack unwinding, no locks.
-Everything else happens later, on the core dump. The address leads to a type in
-one of these ways:
+The rest is done on the core dump. Most types come from the debug info at the
+saved address:
 
-| Allocation | Evidence | clang | gcc |
-|---|---|:-:|:-:|
-| `new T`, `new T[n]` | `DW_AT_LLVM_alloc_type`, new in LLVM 22 (x86-64, `-O1` and up) | ✓ | |
-| containers, `make_shared`, `make_unique`, `std::function` | the call is inlined from, or is in, `std::allocator<T>::allocate`; DWARF knows `T` | ✓ | ✓ |
-| `return new T;` | compiled to a jump, so the block is what the function returns | ✓ | ✓ |
+- Containers, `make_shared` and `make_unique` allocate through
+  `std::allocator<T>::allocate`, and DWARF knows what `T` is.
+- For a plain `new T`, clang 22 and later record the type in the debug info
+  (`DW_AT_LLVM_alloc_type`, on x86-64 with `-O1` or higher).
 
-**The heap itself** fills in the rest: vtable pointers, typed pointers from
-globals, local variables and other typed blocks, and blocks that come from the
-same `new` expression as a block of known type.
+Blocks that are still unknown get their type from vtable pointers, from typed
+pointers that lead to them (globals, locals, fields of other blocks), or from
+other blocks allocated by the same `new`.
 
-**Contradictions are resolved.** Compilers merge functions with identical code, so
-`allocator<double>` and `allocator<Foo*>` may share one address and debug info
-describes only one of them. If typed pointers disagree with an allocation site,
-the site is ignored.
+Compilers and linkers sometimes merge functions with identical code, so an address
+inside `allocator<double>` may really be a call from `allocator<Foo*>`. If the
+pointers in the heap disagree with an allocation site, heapwhy ignores the site.
 
-**Ownership matters.** In a plain reachability analysis, a single stale pointer on
-a stack is enough to stop the real owner of an object from being credited for it.
-heapwhy ranks references: the pointer inside a `std::vector` or `std::unique_ptr`
-*owns*, a raw pointer *points to*, a word that merely looks like a pointer *may
-refer to*. Each object listens only to the strongest references it has. Weaker
-ones count only where nothing better makes the object reachable, so nothing is
-ever reported as leaked because of this. In the export they are weak edges, which
-makes DevTools compute the same retained sizes.
+To decide what holds a block, heapwhy prefers owners such as `std::vector` and
+`std::unique_ptr` to raw pointers, and raw pointers to values that only look like
+pointers. Otherwise one stale pointer on the stack would hide the real owner.
 
-## Does it get the types right?
+## Accuracy
 
-`heapwhy evaluate <core>` hides some of the evidence and compares the remaining
-conclusions with it, block by block. For cppcheck 2.16 checking one of its own
-source files (about 600,000 live blocks, clang 22, `-O2`):
+`heapwhy evaluate <core>` hides part of the evidence, infers the types again and
+compares the results. On cppcheck 2.16 checking one of its own files (about 600,000
+blocks, clang 22, `-O2`):
 
-| Evidence used | Correct | Wrong | Untyped |
+| | Correct | Wrong | No type |
 |---|--:|--:|--:|
-| without the LLVM attribute | 100% | 0 | 0 |
-| without the runtime, i.e. from a plain core dump | 97% | 0 | 3% |
+| without the clang attribute | 100% | 0 | 0 |
+| without the preloaded library | 97% | 0 | 3% |
 
-That is **one program**, and a favourable one: it hardly uses custom allocators.
-Please report what you see on yours. The analysis took under 4 seconds.
+So far this is the only large program it has been measured on, and an easy one,
+because it barely uses custom allocators. If you try it on something else, please
+open an issue with the numbers you get.
 
-The runtime added about 7.5 ns to a malloc/free pair in a tight loop (10.3 to
-17.9 ns on an Apple M-series core), and no measurable time to a real program.
+## Known problems
 
-## Limitations
+- jemalloc, tcmalloc, mimalloc and musl are not supported.
+- x86-64 has only been tested under emulation. The glibc versions tested are 2.44,
+  and 2.31 and 2.36 on aarch64 only.
+- A memory pool shows up as one big block. It may even get the type of the first
+  object in it, which happens with `std::pmr`.
+- If the program replaces `operator new` or links libstdc++ statically, the saved
+  addresses are useless. In our test program 72% of blocks still got a type.
+- libc++ works less well than libstdc++ (86% of blocks typed in the same test).
+- `malloc(sizeof(T))` only gets a type if a typed pointer leads to it.
+- Memory held through several raw pointers has no single owner and is listed as
+  "held from several places".
+- 8 million blocks take 1.8 GB of RAM to analyse.
 
-- 64-bit Linux with glibc malloc, on x86-64 and aarch64. No jemalloc, tcmalloc,
-  mimalloc or musl yet. Tested with glibc 2.44 on both (x86-64 only under
-  emulation so far), and with 2.31 and 2.36 on aarch64.
-- Memory pools and arenas look like one big block, without a type or, worse, with
-  the type of the object that happens to come first (`std::pmr`, for example).
-- If a program replaces `operator new`, or links libstdc++ statically, allocation
-  sites point into that operator and say nothing about types. Vtables and pointers
-  still work, but only 72% of the blocks in our test program got a type that way.
-- libc++ containers are typed through their allocations, but their internals are
-  not understood as well as those of libstdc++ (86% of blocks in the same test).
-- A heap of many tiny objects takes a lot of memory to analyse: 1.8 GB for
-  8 million blocks.
-- `malloc(sizeof(T))` is typed only if a typed pointer leads to the block.
-- A structure that is held through several raw pointers has no single owner, and
-  its memory is shown as "held from several places".
+## Similar projects
 
-## Related work
-
-[Core Explorer](https://github.com/core-explorer/core-explorer) and
-[chap](https://github.com/vmware-archive/chap) explore the heap in core dumps;
-[heaptrack](https://github.com/KDE/heaptrack) and
-[bytehound](https://github.com/koute/bytehound) profile allocations over time. The
-idea of propagating types through pointers goes back to Bryan Cantrill's
-[Postmortem Object Type Identification](https://arxiv.org/abs/cs/0309037).
+- [Core Explorer](https://github.com/core-explorer/core-explorer) and
+  [chap](https://github.com/vmware-archive/chap) also look at the heap in core
+  dumps.
+- [heaptrack](https://github.com/KDE/heaptrack) and
+  [bytehound](https://github.com/koute/bytehound) record allocations while the
+  program runs.
+- [Postmortem Object Type Identification](https://arxiv.org/abs/cs/0309037) by
+  Bryan Cantrill describes the idea of spreading types through pointers.
 
 ## License
 
