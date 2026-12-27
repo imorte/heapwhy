@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Builds zoo.cpp in many configurations, dumps its core and checks the result.
+layouts.cpp does the same for heaps that are laid out in unusual ways.
 
 Every configuration runs in its own directory, so they can run in parallel.
 Configurations that need a compiler or emulator that isn't installed are skipped,
@@ -37,6 +38,7 @@ EXPECTED = {
     "Order*[]": 20,
 }
 LEAKED = 50
+EXPECTED_LAYOUTS = {"Small": 60_000, "FromThread": 1000, "double[]": 40}
 
 
 def run(cmd, **kw):
@@ -102,7 +104,7 @@ def clang_major():
     return int(run(["clang++", "-dumpversion"]).stdout.split(".")[0])
 
 
-def build(cfg, tmp):
+def build(cfg, tmp, program="zoo"):
     compiler, arch, opt, tracked = cfg
     cross = arch != HOST
     triple = f"{arch}-linux-gnu"
@@ -110,8 +112,8 @@ def build(cfg, tmp):
         cxx = ["clang++"] + ([f"--target={triple}"] if cross else [])
     else:
         cxx = [f"{triple}-g++" if cross else "g++"]
-    exe = os.path.join(tmp, "zoo")
-    run(cxx + ["-std=c++20", "-g", opt, "-pthread", os.path.join(HERE, "zoo.cpp"), "-o", exe])
+    exe = os.path.join(tmp, program)
+    run(cxx + ["-std=c++20", "-g", opt, "-pthread", os.path.join(HERE, program + ".cpp"), "-o", exe])
     rt = os.path.join(tmp, "libheapwhy_rt.so")
     if compiler == "clang":
         cc = ["clang"] + ([f"--target={triple}"] if cross else [])
@@ -140,12 +142,28 @@ def config_name(cfg):
     return f"{compiler}-{arch}{opt}-{'tracked' if tracked else 'plain'}"
 
 
-def check(cfg, heapwhy, keep, round):
-    compiler, arch, opt, tracked = cfg
-    name = config_name(cfg) + (f"#{round}" if round else "")
+def fresh_directory(keep, name):
     tmp = os.path.join(keep, name)
     shutil.rmtree(tmp, ignore_errors=True)
     os.makedirs(tmp)
+    return tmp
+
+
+def check_layouts(cfg, heapwhy, keep, round):
+    name = "layouts-" + config_name(cfg) + (f"#{round}" if round else "")
+    tmp = fresh_directory(keep, name)
+    exe, core = build(cfg, tmp, "layouts")
+    snap_path = os.path.join(tmp, "layouts.heapsnapshot")
+    run([heapwhy, "export", "--exe", exe, core, snap_path])
+    counts = collections.Counter(Snapshot(snap_path).names)
+    return name, [f"{t}: {counts[t]} blocks instead of {want}" for t, want in EXPECTED_LAYOUTS.items()
+                  if counts[t] != want]
+
+
+def check(cfg, heapwhy, keep, round):
+    compiler, arch, opt, tracked = cfg
+    name = config_name(cfg) + (f"#{round}" if round else "")
+    tmp = fresh_directory(keep, name)
     exe, core = build(cfg, tmp)
     snap_path = os.path.join(tmp, "zoo.heapsnapshot")
     run([heapwhy, "export", "--exe", exe, core, snap_path])
@@ -193,7 +211,7 @@ def check(cfg, heapwhy, keep, round):
         problems.append(f"{len(untyped)} blocks have no type: {sorted(untyped, reverse=True)[:3]}")
     if retained("g_samples") < 8_000_000:
         problems.append("g_samples does not retain its buffer")
-    return name, problems, counts, report
+    return name, problems
 
 
 def main():
@@ -218,13 +236,15 @@ def main():
     if not configs:
         print("nothing to test")
         return 1
-    configs = [(c, r) for c in configs for r in range(args.repeat)]
+    # The compiler makes no difference to where blocks are.
+    configs = ([(check, c, r) for c in configs for r in range(args.repeat)] +
+               [(check_layouts, c, r) for c in configs if c[0] == "gcc" and c[2] == "-O2" for r in range(args.repeat)])
     failed = 0
     with concurrent.futures.ThreadPoolExecutor(args.j) as pool:
-        futures = {pool.submit(check, c, args.heapwhy, args.keep, r): config_name(c) for c, r in configs}
+        futures = {pool.submit(f, c, args.heapwhy, args.keep, r): f"{f.__name__} {config_name(c)}" for f, c, r in configs}
         for f in concurrent.futures.as_completed(futures):
             try:
-                name, problems, _, _ = f.result()
+                name, problems = f.result()
             except Exception as e:
                 name, problems = futures[f], [repr(e)]
             print(("FAIL  " if problems else "ok    ") + name)

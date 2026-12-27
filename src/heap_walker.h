@@ -34,8 +34,6 @@ struct HeapStats {
   uint64_t free_bytes = 0;      // in the allocator's bins
   uint64_t cached_bytes = 0;    // freed, but parked in thread caches or fastbins
   uint64_t top_bytes = 0;       // never used tail of each arena
-  uint64_t arenas = 0;
-  uint64_t mmapped = 0;
 };
 
 struct Heap {

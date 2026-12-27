@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "../runtime/tag.h"
 
@@ -44,6 +45,7 @@ class Walker {
     std::sort(heap_.ranges.begin(), heap_.ranges.end(),
               [](const HeapRange& a, const HeapRange& b) { return a.lo < b.lo; });
     find_cache_key();
+    find_tops();
     for (const auto& chain : chains_) classify(chain);
     std::sort(heap_.blocks.begin(), heap_.blocks.end(),
               [](const HeapBlock& a, const HeapBlock& b) { return a.addr < b.addr; });
@@ -62,127 +64,151 @@ class Walker {
     return start;
   }
 
-  // Follows chunk sizes from lo. A genuine heap ends exactly at hi, either with
-  // the top chunk or with the small fenceposts glibc writes when it abandons a
-  // heap; anything else runs into an impossible size almost immediately.
-  bool follow_chain(uint64_t lo, uint64_t hi, std::vector<Chunk>* out) const {
+  // Neighbouring mappings with the same protection are merged by the kernel, so
+  // one region can hold any mix of heaps, large blocks and unrelated memory.
+  void walk_region(uint64_t lo, uint64_t hi) {
+    region_ = core_.view(lo, hi - lo);
+    if (!region_) return;
+    region_lo_ = lo, region_hi_ = hi;
+    uint64_t rest = lo;  // end of the last part that was recognised
+    for (uint64_t at = lo; at < hi;) {
+      uint64_t end = walk_thread_heap(at, hi);
+      if (!end) end = walk_main_heap(at, hi);
+      if (!end) end = walk_mmapped(at, rest, hi);
+      if (end) rest = end;
+      at = end ? end : at + kPage;
+    }
+  }
+
+  // Reads from the current region; zero outside of it.
+  uint64_t word(uint64_t addr) const {
+    uint64_t w = 0;
+    if (addr >= region_lo_ && addr < region_hi_ && region_hi_ - addr >= sizeof w)
+      std::memcpy(&w, region_ + (addr - region_lo_), sizeof w);
+    return w;
+  }
+
+  // Follows chunk sizes from lo and returns the end of the heap, or 0 if this is
+  // not one. Anything but a genuine heap runs into an impossible size almost
+  // immediately. The chain ends with the top chunk, or with a fencepost if glibc
+  // had to continue the heap elsewhere.
+  uint64_t follow_chain(uint64_t lo, uint64_t hi, std::vector<Chunk>* out) const {
     out->clear();
-    const std::byte* mem = core_.view(lo, hi - lo);
-    if (!mem) return false;
     uint64_t at = lo;
     while (at < hi) {
-      if (hi - at < kHeader) return false;
-      uint64_t raw;
-      std::memcpy(&raw, mem + (at - lo) + 8, sizeof raw);
+      if (hi - at < kHeader) return 0;
+      uint64_t raw = word(at + 8);
       uint64_t size = raw & ~kFlags;
-      if (size == 0 || size == kHeader) return out->size() > 1 && hi - at <= 4 * kHeader;
-      if (size < kMinChunk || size % 16 || size > hi - at || (raw & kMmapped)) return false;
+      bool last = hi - at <= 4 * kHeader && out->size() > 1;
+      if (size == 0 && last) return hi;
+      if (size == kHeader && !out->empty()) {
+        // Its flag tells whether the block in front of it is in use.
+        out->push_back({at, raw});
+        if (last) return hi;
+        // Always two in a row, at the end of a page.
+        uint64_t end = at + 2 * kHeader;
+        return end % kPage == 0 && end <= hi && word(at + kHeader + 8) == (kHeader | kPrevInUse) ? end : 0;
+      }
+      if (size < kMinChunk || size % 16 || size > hi - at || (raw & kMmapped))
+        return at % kPage == 0 && out->size() > 1 && may_end_at(at, hi, *out) ? at : 0;
       out->push_back({at, raw});
       at += size;
     }
-    return out->size() > 1;
+    return out->size() > 1 ? hi : 0;
   }
 
-  void walk_region(uint64_t lo, uint64_t hi) {
-    if (walk_thread_arenas(lo, hi)) return;
-    if (walk_main_heap(lo, hi)) return;
-    walk_mmapped(lo, hi);
+  // Whether a chain that stops making sense at a page boundary was a heap up to
+  // there: something else of the allocator follows, or it has tagged blocks.
+  bool may_end_at(uint64_t at, uint64_t hi, const std::vector<Chunk>& chain) const {
+    HeapBlock b;
+    if (thread_heap_size(at, hi) || mmapped_end(at, at, hi, &b)) return true;
+    return std::any_of(chain.begin(), chain.end(), [&](const Chunk& c) {
+      HeapBlock block;
+      block.addr = c.addr + kHeader;
+      block.size = c.size() - 8;
+      return apply_tag(hw_block_end(block.addr, c.raw_size) - HW_TAG_SIZE, &block);
+    });
   }
 
-  // The brk heap normally starts at the first byte of its mapping, but it may
-  // have been merged with something in front of it.
-  bool walk_main_heap(uint64_t lo, uint64_t hi) {
+  // The main heap starts on a page boundary, but not always at the beginning of
+  // a mapping. If brk cannot grow, it consists of several pieces.
+  uint64_t walk_main_heap(uint64_t at, uint64_t hi) {
+    // The very first chunk has nothing in front of it.
+    if ((word(at + 8) & kFlags) != kPrevInUse) return 0;
     std::vector<Chunk> chain;
-    for (uint64_t start = lo; start < hi; start += kPage) {
-      auto raw = core_.read<uint64_t>(start + 8);
-      // The very first chunk has nothing in front of it.
-      if (!raw || (*raw & kFlags) != kPrevInUse) continue;
-      if (!follow_chain(start, hi, &chain)) continue;
-      heap_.ranges.push_back({start, hi});
-      heap_.stats.arenas++;
-      chains_.push_back(std::move(chain));
-      return true;
-    }
-    return false;
+    uint64_t end = follow_chain(at, hi, &chain);
+    if (!end) return 0;
+    heap_.ranges.push_back({at, end});
+    chains_.push_back(std::move(chain));
+    return end;
   }
 
   // Arenas other than the main one live in 64 MiB aligned heaps that begin with
-  // struct heap_info { arena, prev, size, mprotect_size, ... }.
-  bool walk_thread_arenas(uint64_t lo, uint64_t hi) {
-    bool found = false;
-    uint64_t base = (lo + kArenaAlign - 1) & ~(kArenaAlign - 1);
-    for (; base < hi; base += kArenaAlign) {
-      auto arena = core_.read<uint64_t>(base);
-      auto prev = core_.read<uint64_t>(base + 8);
-      auto size = core_.read<uint64_t>(base + 16);
-      auto committed = core_.read<uint64_t>(base + 24);
-      if (!arena || !prev || !size || !committed) continue;
-      if (*size == 0 || *size % kPage || *size > kArenaAlign || *committed < *size) continue;
-      if (*size > hi - base || *prev % kArenaAlign) continue;
-      uint64_t arena_offset = *arena % kArenaAlign;
-      if (arena_offset < 32 || arena_offset > 128 || !core_.find(*arena)) continue;
+  // struct heap_info { arena, prev, size, mprotect_size, ... }. Returns the size
+  // of the heap at `base`, or 0.
+  uint64_t thread_heap_size(uint64_t base, uint64_t hi) const {
+    if (base % kArenaAlign || hi - base < kPage) return 0;
+    uint64_t arena = word(base), prev = word(base + 8), size = word(base + 16);
+    if (!arena || size == 0 || size % kPage || size > kArenaAlign || word(base + 24) < size) return 0;
+    if (size > hi - base || prev % kArenaAlign) return 0;
+    uint64_t arena_offset = arena % kArenaAlign;
+    return arena_offset >= 32 && arena_offset <= 128 && core_.find(arena) ? size : 0;
+  }
 
-      // The first heap of an arena also holds its malloc_state, whose size
-      // depends on the glibc version: probe for the chunk that comes after it.
-      bool first = *arena - arena_offset == base;
-      uint64_t from = base + (first ? arena_offset + 512 : 32);
-      uint64_t to = base + (first ? 8192 : 256);
-      std::vector<Chunk> chain;
-      for (uint64_t start = (from + 15) & ~15ull; start < to; start += 16) {
-        if (!follow_chain(start, base + *size, &chain)) continue;
-        heap_.ranges.push_back({base, base + *size});
-        if (first) heap_.stats.arenas++;
-        chains_.push_back(std::move(chain));
-        found = true;
-        break;
-      }
+  uint64_t walk_thread_heap(uint64_t base, uint64_t hi) {
+    uint64_t size = thread_heap_size(base, hi);
+    if (!size) return 0;
+    // The first heap of an arena also holds its malloc_state, whose size
+    // depends on the glibc version: probe for the chunk that comes after it.
+    uint64_t arena = word(base), arena_offset = arena % kArenaAlign;
+    bool first = arena - arena_offset == base;
+    uint64_t from = base + (first ? arena_offset + 512 : 32);
+    uint64_t to = base + (first ? 8192 : 256);
+    std::vector<Chunk> chain;
+    for (uint64_t start = (from + 15) & ~15ull; start < to; start += 16) {
+      if (follow_chain(start, base + size, &chain) != base + size) continue;
+      heap_.ranges.push_back({base, base + size});
+      chains_.push_back(std::move(chain));
+      return base + size;
     }
-    return found;
+    return 0;
   }
 
   // Large blocks get their own mapping: { offset from the start of the mapping,
   // size | 2 }, then the block. The offset is zero unless the program asked for
-  // a particular alignment. The kernel merges neighbouring mappings, so every
-  // page may start one.
-  void walk_mmapped(uint64_t lo, uint64_t hi) {
-    const std::byte* mem = core_.view(lo, hi - lo);
-    if (!mem) return;
-    auto word = [&](uint64_t addr) {
-      uint64_t w;
-      std::memcpy(&w, mem + (addr - lo), sizeof w);
-      return w;
-    };
-    // Returns the end of the mapping if there is a chunk header at `header`.
-    auto accept = [&](uint64_t header) -> uint64_t {
-      uint64_t offset = word(header), raw = word(header + 8);
-      if ((raw & kFlags) != kMmapped || offset > header - lo) return 0;
-      uint64_t start = header - offset;
-      if (start % kPage || (offset && !instrumented_)) return 0;
-      if ((raw & ~kFlags) < kMinChunk || (raw & ~kFlags) > hi - header) return 0;
-      HeapBlock b;
-      b.addr = header + kHeader;
-      uint64_t end = hw_block_end(b.addr, raw);
-      if (end % kPage || end > hi || end < b.addr + HW_TAG_SIZE) return 0;
-      b.chunk_size = end - start;
-      b.size = end - b.addr;
-      bool tagged = apply_tag(end - HW_TAG_SIZE, &b);
-      if (!tagged && instrumented_) return 0;
-      heap_.ranges.push_back({start, end});
-      heap_.stats.mmapped++;
-      add_live(b, tagged);
-      return end;
-    };
-    for (uint64_t page = lo; page < hi;) {
-      uint64_t end = accept(page);
-      if (!end && instrumented_) {
-        // Aligned to more than a page: the header ends right at the boundary.
-        if (page > lo) end = accept(page - kHeader);
-        // Aligned to less: the offset must match the position in this page.
-        for (uint64_t h = page + 16; !end && h < page + kPage; h += 16)
-          if (word(h) == h - page) end = accept(h);
-      }
-      page = end ? end : page + kPage;
+  // a particular alignment. Returns the end of the mapping if there is such a
+  // header at `header`, or 0.
+  uint64_t mmapped_end(uint64_t header, uint64_t lo, uint64_t hi, HeapBlock* b, bool* tagged = nullptr) const {
+    uint64_t offset = word(header), raw = word(header + 8);
+    if ((raw & kFlags) != kMmapped || offset > header - lo) return 0;
+    uint64_t start = header - offset;
+    if (start % kPage || (offset && !instrumented_)) return 0;
+    if ((raw & ~kFlags) < kMinChunk || (raw & ~kFlags) > hi - header) return 0;
+    b->addr = header + kHeader;
+    uint64_t end = hw_block_end(b->addr, raw);
+    if (end % kPage || end > hi || end < b->addr + HW_TAG_SIZE) return 0;
+    b->chunk_size = end - start;
+    b->size = end - b->addr;
+    bool has_tag = apply_tag(end - HW_TAG_SIZE, b);
+    if (tagged) *tagged = has_tag;
+    return has_tag || !instrumented_ ? end : 0;
+  }
+
+  uint64_t walk_mmapped(uint64_t page, uint64_t lo, uint64_t hi) {
+    HeapBlock b;
+    bool tagged = false;
+    uint64_t end = mmapped_end(page, lo, hi, &b, &tagged);
+    if (!end && instrumented_) {
+      // Aligned to more than a page: the header ends right at the boundary.
+      if (page > lo) end = mmapped_end(page - kHeader, lo, hi, &b, &tagged);
+      // Aligned to less: the offset must match the position in this page.
+      for (uint64_t h = page + 16; !end && h < page + kPage; h += 16)
+        if (word(h) == h - page) end = mmapped_end(h, lo, hi, &b, &tagged);
     }
+    if (!end) return 0;
+    heap_.ranges.push_back({end - b.chunk_size, end});
+    add_live(b, tagged);
+    return end;
   }
 
   bool apply_tag(uint64_t tag_addr, HeapBlock* b) const {
@@ -236,6 +262,25 @@ class Walker {
       if (count > best) best = count, cache_key_ = key;
   }
 
+  // If a new piece of the main heap ends where an older one begins, its top chunk
+  // is not the last of the chain and looks like a block in use. Only libc's own
+  // data points to the header of a chunk, though, and never to one in use.
+  void find_tops() {
+    std::unordered_set<uint64_t> candidates;
+    for (const auto& chain : chains_)
+      for (size_t i = 0; i + 1 < chain.size(); ++i)
+        if (chain[i + 1].addr % kPage == 0 && (chain[i + 1].raw_size & kPrevInUse)) candidates.insert(chain[i].addr);
+    if (candidates.empty()) return;
+    for (const Segment& s : core_.segments()) {
+      if (!s.writable) continue;
+      for (const HeapRange& r : files_) {
+        uint64_t lo = (std::max(s.lo, r.lo) + 7) & ~7ull, hi = std::min(s.data_hi, r.hi);
+        for (; lo < hi && hi - lo >= 8; lo += 8)
+          if (auto w = core_.read<uint64_t>(lo); w && candidates.contains(*w)) tops_.insert(*w);
+      }
+    }
+  }
+
   bool looks_cached(uint64_t user, uint64_t size, bool untagged) const {
     auto next = cache_link(user);
     if (!next && untagged) {
@@ -263,9 +308,9 @@ class Walker {
   void classify(const std::vector<Chunk>& chain) {
     for (size_t i = 0; i < chain.size(); ++i) {
       const Chunk& c = chain[i];
-      if (i + 1 == chain.size()) {
+      if (i + 1 == chain.size() || tops_.contains(c.addr)) {
         heap_.stats.top_bytes += c.size();
-        break;
+        continue;
       }
       if (!(chain[i + 1].raw_size & kPrevInUse)) {
         heap_.stats.free_bytes += c.size();
@@ -288,7 +333,10 @@ class Walker {
   const CoreFile& core_;
   const std::vector<HeapRange>& files_;
   const bool instrumented_;
+  const std::byte* region_ = nullptr;
+  uint64_t region_lo_ = 0, region_hi_ = 0;
   std::vector<std::vector<Chunk>> chains_;
+  std::unordered_set<uint64_t> tops_;
   uint64_t cache_key_ = 0;
   Heap heap_;
 };
