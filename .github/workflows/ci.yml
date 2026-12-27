@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main, ci]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  # Everything, in the development image: clang 22 and gcc, and programs for both
+  # architectures. Those for the machine's own one get their core dumps from the
+  # kernel, the others from qemu.
+  test:
+    name: ${{ matrix.arch }}, ${{ matrix.compiler }}${{ matrix.sanitize == 'ON' && ', sanitizers' || '' }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: x86-64, runner: ubuntu-24.04, compiler: gcc, cxx: g++, sanitize: 'OFF'}
+          - {arch: x86-64, runner: ubuntu-24.04, compiler: clang, cxx: clang++, sanitize: 'ON'}
+          - {arch: arm64, runner: ubuntu-24.04-arm, compiler: clang, cxx: clang++, sanitize: 'OFF'}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - name: Build the development image
+        uses: docker/build-push-action@v7
+        with:
+          context: docker
+          tags: heapwhy-dev
+          load: true
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,scope=${{ matrix.arch }},mode=max
+      - name: Let the kernel write core dumps to the current directory
+        run: sudo sysctl -w kernel.core_pattern=core
+      - name: Build
+        run: |
+          scripts/dev.sh sh -ec '
+            cmake -S . -B build -G Ninja -DCMAKE_COMPILE_WARNING_AS_ERROR=ON \
+              -DCMAKE_C_COMPILER=${{ matrix.compiler }} -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} \
+              -DHEAPWHY_SANITIZE=${{ matrix.sanitize }}
+            cmake --build build'
+      - name: Test
+        run: scripts/dev.sh env HEAPWHY_E2E_ALL=1 ctest --test-dir build --output-on-failure --verbose
+      - name: Make the core dumps readable
+        if: failure()
+        run: sudo chown -R "$USER" build
+      - name: Keep the core dumps
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-${{ matrix.arch }}-${{ matrix.compiler }}
+          path: build/e2e
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # What the README tells people to do, on a stock system with an older glibc and
+  # older compilers. Only tests programs for the machine's own architecture.
+  ubuntu:
+    name: Ubuntu 24.04, ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: x86-64, runner: ubuntu-24.04}
+          - {arch: arm64, runner: ubuntu-24.04-arm}
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libdw-dev
+      - run: sudo sysctl -w kernel.core_pattern=core
+      - run: cmake -S . -B build && cmake --build build -j
+      - run: ulimit -c unlimited && ctest --test-dir build --output-on-failure --verbose
