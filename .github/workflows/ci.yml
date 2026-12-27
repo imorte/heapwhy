@@ -2,11 +2,14 @@ name: CI
 
 on:
   push:
-    branches: [main, ci]
+    branches: [main]
   pull_request:
 
 permissions:
   contents: read
+
+env:
+  DOCKER_BUILD_RECORD_UPLOAD: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -49,6 +52,8 @@ jobs:
             cmake --build build'
       - name: Test
         run: scripts/dev.sh env HEAPWHY_E2E_ALL=1 ctest --test-dir build --output-on-failure --verbose
+      - name: Test with more memory layouts
+        run: scripts/dev.sh python3 tests/e2e/check.py --heapwhy build/heapwhy --plain --all --repeat 3 --keep build/e2e-repeated
       - name: Make the core dumps readable
         if: failure()
         run: sudo chown -R "$USER" build
@@ -57,7 +62,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: e2e-${{ matrix.arch }}-${{ matrix.compiler }}
-          path: build/e2e
+          path: build/e2e*
           if-no-files-found: ignore
           retention-days: 7
 

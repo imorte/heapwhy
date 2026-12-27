@@ -231,6 +231,8 @@ def main():
                     help="fail instead of skipping when a compiler or emulator is missing")
     ap.add_argument("-j", type=int, default=6)
     args = ap.parse_args()
+    # The programs run in directories of their own.
+    args.heapwhy, args.keep = os.path.abspath(args.heapwhy), os.path.abspath(args.keep)
     configs = [(c, a, o, t) for c in ("clang", "gcc") for a in ("x86_64", "aarch64") for o in ("-O0", "-O2")
                for t in ((True, False) if args.plain else (True,))]
     configs = [c for c in configs if args.only in config_name(c)]

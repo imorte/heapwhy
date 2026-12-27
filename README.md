@@ -1,5 +1,7 @@
 # heapwhy
 
+[![CI](https://github.com/imorte/heapwhy/actions/workflows/ci.yml/badge.svg)](https://github.com/imorte/heapwhy/actions/workflows/ci.yml)
+
 C++ heap snapshots from Linux core dumps.
 
 heapwhy reads a core dump, works out the type of every heap block and which
@@ -82,6 +84,9 @@ cmake -S . -B build && cmake --build build
 ctest --test-dir build
 ```
 
+The tests write core dumps, so they need `ulimit -c unlimited` and
+`sudo sysctl kernel.core_pattern=core`.
+
 On a Mac, `scripts/dev.sh <command>` runs a command in a Linux container with
 everything installed.
 
@@ -130,8 +135,8 @@ open an issue with the numbers you get.
 ## Known problems
 
 - jemalloc, tcmalloc, mimalloc and musl are not supported.
-- x86-64 has only been tested under emulation. The glibc versions tested are 2.44,
-  and 2.31 and 2.36 on aarch64 only.
+- Tested with glibc 2.39 and 2.44 on x86-64 and aarch64, and with 2.31 and 2.36 on
+  aarch64 only.
 - A memory pool shows up as one big block. It may even get the type of the first
   object in it, which happens with `std::pmr`.
 - If the program replaces `operator new` or links libstdc++ statically, the saved
