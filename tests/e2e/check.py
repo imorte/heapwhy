@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""Builds zoo.cpp in many configurations, dumps its core and checks the result.
+
+Every configuration runs in its own directory, so they can run in parallel.
+"""
+import argparse, collections, concurrent.futures, json, os, platform, re, shutil, subprocess, sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+RUNTIME = os.path.join(HERE, "../../runtime/heapwhy_rt.c")
+HOST = platform.machine()
+
+# Type name -> number of blocks. True for every compiler and architecture.
+EXPECTED = {
+    "std::_Rb_tree_node<std::pair<int const, Order>>": 1000,
+    "std::_Hash_node<std::pair<std::string const, std::unique_ptr<Session>>, true>": 500,
+    "Session": 500,
+    "Event[]": 500,
+    "Node": 2000,
+    "Circle": 200,
+    "Square": 100,
+    "Matrix[]": 1,
+    "double[]": 7 + 1,
+    "Widget": 40 + 1,
+    "std::_Sp_counted_ptr_inplace<Config>": 1,
+    "std::_Sp_counted_ptr_inplace<Peer>": 2,
+    "std::_List_node<Job>": 60,
+    "Order": 60,
+    "CRecord": 90,
+    "hidden::Secret": 70,
+    "Task": 100,
+    "Payload[]": 1,
+    "Twin1": 30,
+    "Twin2": 30,
+    "long*[]": 20,
+    "Order*[]": 20,
+}
+LEAKED = 50
+
+
+def run(cmd, **kw):
+    r = subprocess.run(cmd, capture_output=True, text=True, **kw)
+    if r.returncode != 0 and not kw.get("expect_crash"):
+        raise RuntimeError(f"{' '.join(cmd)}\n{r.stdout[-2000:]}{r.stderr[-4000:]}")
+    return r
+
+
+def canonical(name):
+    """Compilers disagree about where const goes and how to name lambdas."""
+    name = re.sub(r"const (int|std::string)\b", r"\1 const", name)
+    return re.sub(r"\blong int\b", "long", name).replace(" *", "*")
+
+
+class Snapshot:
+    def __init__(self, path):
+        d = json.load(open(path))
+        meta, self.strings = d["snapshot"]["meta"], d["strings"]
+        w, n = len(meta["node_fields"]), d["nodes"]
+        self.weak = meta["edge_types"][0].index("weak")
+        self.synthetic = meta["node_types"][0].index("synthetic")
+        self.types, self.names = n[0::w], [canonical(self.strings[i]) for i in n[1::w]]
+        self.sizes, counts = n[3::w], n[4::w]
+        e, at = d["edges"], 0
+        self.out = []
+        for c in counts:
+            self.out.append([(e[k], e[k + 1], e[k + 2] // w) for k in range(at, at + 3 * c, 3)])
+            at += 3 * c
+        assert at == len(e) == 3 * d["snapshot"]["edge_count"]
+        assert len(self.names) == d["snapshot"]["node_count"]
+
+    def reach(self, without=None):
+        seen, todo = {0}, [0]
+        while todo:
+            for kind, _, to in self.out[todo.pop()]:
+                if kind != self.weak and to != without and to not in seen:
+                    seen.add(to)
+                    todo.append(to)
+        return seen
+
+    def retained(self, node):
+        """By definition: what becomes unreachable without the node."""
+        return sum(self.sizes[v] for v in self.all_reachable() - self.reach(without=node))
+
+    def all_reachable(self):
+        if not hasattr(self, "_all"):
+            self._all = self.reach()
+        return self._all
+
+
+def build(cfg, tmp):
+    compiler, arch, opt, tracked = cfg
+    cross = arch != HOST
+    triple = f"{arch}-linux-gnu"
+    if compiler == "clang":
+        cxx = ["clang++"] + ([f"--target={triple}"] if cross else [])
+    else:
+        cxx = [f"{triple}-g++" if cross else "g++"]
+    exe = os.path.join(tmp, "zoo")
+    run(cxx + ["-std=c++20", "-g", opt, "-pthread", os.path.join(HERE, "zoo.cpp"), "-o", exe])
+    rt = os.path.join(tmp, "libheapwhy_rt.so")
+    cc = ["clang"] + ([f"--target={triple}"] if cross else [])
+    run(cc + ["-O2", "-shared", "-fPIC", "-fvisibility=hidden", "-fno-builtin", "-Wall", "-Wextra", "-Werror",
+              RUNTIME, "-o", rt])
+    env = dict(os.environ)
+    if tracked:
+        env["LD_PRELOAD"] = rt if not cross else ""
+    cmd = [exe]
+    if cross:
+        cmd = [f"qemu-{arch}"] + (["-E", f"LD_PRELOAD={rt}"] if tracked else []) + [exe]
+        env.pop("LD_PRELOAD", None)
+    subprocess.run(cmd, cwd=tmp, env=env, capture_output=True, timeout=60)
+    cores = [f for f in os.listdir(tmp) if f.startswith("core") or f.endswith(".core")]
+    if len(cores) != 1:
+        raise RuntimeError(f"expected one core dump, got {os.listdir(tmp)}")
+    return exe, os.path.join(tmp, cores[0])
+
+
+def config_name(cfg):
+    compiler, arch, opt, tracked = cfg
+    return f"{compiler}-{arch}{opt}-{'tracked' if tracked else 'plain'}"
+
+
+def check(cfg, heapwhy, keep, round):
+    compiler, arch, opt, tracked = cfg
+    name = config_name(cfg) + (f"#{round}" if round else "")
+    tmp = os.path.join(keep, name)
+    shutil.rmtree(tmp, ignore_errors=True)
+    os.makedirs(tmp)
+    exe, core = build(cfg, tmp)
+    snap_path = os.path.join(tmp, "zoo.heapsnapshot")
+    run([heapwhy, "export", "--exe", exe, core, snap_path])
+    report = run([heapwhy, "report", "--exe", exe, "--rows", "60", core]).stdout
+    open(os.path.join(tmp, "report.txt"), "w").write(report)
+    s = Snapshot(snap_path)
+    problems = []
+    counts = collections.Counter(s.names)
+
+    # Only the attribute that clang emits for optimised x86-64 code names the
+    # type of objects that no typed pointer refers to.
+    attribute = compiler == "clang" and arch == "x86_64" and opt != "-O0" and tracked
+    expected = dict(EXPECTED)
+    if not attribute:
+        del expected["Task"]  # held by a local variable of a thread
+    if not tracked:
+        expected["Widget"] -= 1  # one is inside of a std::variant
+
+    for type_name, want in expected.items():
+        if counts[type_name] != want:
+            problems.append(f"{type_name}: {counts[type_name]} blocks instead of {want}")
+    if counts["Temp"] or counts["Temp[]"]:
+        problems.append(f"{counts['Temp']} freed Temp objects are shown as live")
+
+    leaked = s.names.index("(unreachable)")
+    lost = s.reach() - s.reach(without=leaked) - {leaked}
+    leaks = collections.Counter(s.names[v] for v in lost)
+    if tracked and (len(lost) != LEAKED):
+        problems.append(f"{len(lost)} leaked blocks instead of {LEAKED}: {leaks.most_common(4)}")
+
+    # Retained sizes: the ones heapwhy prints against the definition.
+    def retained(var):
+        return s.retained(s.names.index(var))
+    size_of = lambda t: sum(sz for sz, n in zip(s.sizes, s.names) if n == t)
+    if retained("g_list") != size_of("Node"):
+        problems.append(f"g_list retains {retained('g_list')}, its nodes have {size_of('Node')}")
+    # The sessions belong to the map although g_recent points at all of them.
+    if retained("g_sessions") < size_of("Session") + size_of("Event[]"):
+        problems.append(f"g_sessions retains only {retained('g_sessions')}")
+    untyped = [(sz, n) for sz, n in zip(s.sizes, s.names) if n.startswith("(untyped")
+               and not re.search(r"\.so|calloc|_dl_|\(untyped\)", n)]
+    if not attribute:
+        untyped = [u for u in untyped if u[1] not in ("(untyped from leak)", "(untyped from worker)")]
+    if tracked and untyped:
+        problems.append(f"{len(untyped)} blocks have no type: {sorted(untyped, reverse=True)[:3]}")
+    if retained("g_samples") < 8_000_000:
+        problems.append("g_samples does not retain its buffer")
+    return name, problems, counts, report
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--heapwhy", default="/build/rel/heapwhy")
+    ap.add_argument("--keep", default="/tmp/heapwhy-e2e")
+    ap.add_argument("--only", default="", help="substring of the configuration name")
+    ap.add_argument("--plain", action="store_true", help="also test without the runtime")
+    ap.add_argument("--repeat", type=int, default=1, help="address space layout differs from run to run")
+    ap.add_argument("-j", type=int, default=6)
+    args = ap.parse_args()
+    configs = [(c, a, o, t) for c in ("clang", "gcc") for a in ("x86_64", "aarch64") for o in ("-O0", "-O2")
+               for t in ((True, False) if args.plain else (True,))]
+    configs = [(c, r) for c in configs if args.only in config_name(c) for r in range(args.repeat)]
+    failed = 0
+    with concurrent.futures.ThreadPoolExecutor(args.j) as pool:
+        futures = {pool.submit(check, c, args.heapwhy, args.keep, r): config_name(c) for c, r in configs}
+        for f in concurrent.futures.as_completed(futures):
+            try:
+                name, problems, _, _ = f.result()
+            except Exception as e:
+                name, problems = futures[f], [repr(e)]
+            print(("FAIL  " if problems else "ok    ") + name)
+            for p in problems:
+                print("        " + p)
+            failed += bool(problems)
+    print(f"{len(configs) - failed} of {len(configs)} configurations passed")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
