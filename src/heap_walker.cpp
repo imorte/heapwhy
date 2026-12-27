@@ -105,9 +105,13 @@ class Walker {
         // Its flag tells whether the block in front of it is in use.
         out->push_back({at, raw});
         if (last) return hi;
-        // Always two in a row, at the end of a page.
-        uint64_t end = at + 2 * kHeader;
-        return end % kPage == 0 && end <= hi && word(at + kHeader + 8) == (kHeader | kPrevInUse) ? end : 0;
+        // Always two in a row at the end of a page, or three if what was left of
+        // the top chunk is too small to be of use.
+        uint64_t end = (at + kPage) & ~(kPage - 1);
+        if (end > hi || end - at < 2 * kHeader || end - at > 3 * kHeader) return 0;
+        for (uint64_t next = at + kHeader; next < end; next += kHeader)
+          if (word(next + 8) != (kHeader | kPrevInUse)) return 0;
+        return end;
       }
       if (size < kMinChunk || size % 16 || size > hi - at || (raw & kMmapped))
         return at % kPage == 0 && out->size() > 1 && may_end_at(at, hi, *out) ? at : 0;

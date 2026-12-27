@@ -1,9 +1,11 @@
 // Heaps whose parts end up right next to each other. The kernel merges such
 // mappings into one, so heapwhy has to find the borders by itself.
+#include <malloc.h>
 #include <pthread.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
@@ -23,6 +25,7 @@ std::vector<Small*> g_small;
 std::vector<FromThread*> g_from_thread;
 std::vector<std::vector<double>> g_big;
 std::vector<Leaked*> g_reachable;
+std::vector<void*> g_fillers;
 std::atomic<bool> g_running{false};
 
 constexpr size_t kStack = 256 << 10;
@@ -39,6 +42,19 @@ constexpr size_t kStack = 256 << 10;
     if (stack == wanted) return stack;
     first->next = nullptr;  // something else is there already
     g_reachable.push_back(first);
+  }
+}
+
+// Fills the current piece of the main heap until exactly `rest` bytes are left.
+// What glibc writes at the end of a piece depends on that number.
+void leave(size_t rest) {
+  constexpr size_t kStep = 64 << 10;
+  for (;;) {
+    size_t top = mallinfo2().keepcost;
+    if (top == rest) return;
+    // The smallest chunk has 32 bytes. If that is too much, start a new piece.
+    size_t chunk = top < rest + 32 || top - rest >= kStep + 32 ? kStep : top - rest;
+    g_fillers.push_back(malloc(chunk - 16));
   }
 }
 
@@ -65,6 +81,11 @@ int main() {
   for (int i = 0; i < 60'000; ++i) {
     g_small.push_back(new Small{});
     if (i % 3000 == 0) g_big.emplace_back(100'000, 1.0);
+  }
+  g_fillers.reserve(1000);
+  for (size_t rest = 32; rest <= 128; rest += 16) {
+    leave(rest);
+    g_small.push_back(new Small{});  // needs a new piece
   }
 
   pthread_attr_t attributes;

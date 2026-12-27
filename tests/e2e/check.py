@@ -38,7 +38,7 @@ EXPECTED = {
     "Order*[]": 20,
 }
 LEAKED = 50
-EXPECTED_LAYOUTS = {"Small": 60_000, "FromThread": 1000, "double[]": 40}
+EXPECTED_LAYOUTS = {"Small": 60_000 + 7, "FromThread": 1000, "double[]": 40}
 
 
 def run(cmd, **kw):
