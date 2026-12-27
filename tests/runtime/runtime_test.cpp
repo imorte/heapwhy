@@ -23,6 +23,8 @@ static uint64_t* tag_of(void* p) {
   return reinterpret_cast<uint64_t*>(hw_block_end(reinterpret_cast<uintptr_t>(p), static_cast<size_t*>(p)[-1]) - 8);
 }
 static bool tagged(void* p) { return hw_tag_valid(reinterpret_cast<uintptr_t>(tag_of(p)), *tag_of(p)); }
+// Hides where a value comes from. Without it _FORTIFY_SOURCE, which Ubuntu turns
+// on by default, knows the requested size and forbids using the rest of a block.
 template <typename T> static T* opaque(T* p) { asm volatile("" : "+r"(p) : : "memory"); return p; }
 static size_t opaque(size_t n) { asm volatile("" : "+r"(n)); return n; }
 
@@ -51,6 +53,7 @@ static void hammer(unsigned seed) {
       ok &= b.p && tagged(b.p) && malloc_usable_size(b.p) >= n;
       if (b.p) {
         // Everything malloc_usable_size reports may be written to.
+        b.p = opaque(b.p);
         memset(b.p, b.fill, malloc_usable_size(b.p));
         ok &= tagged(b.p) && hw_tag_slack(*tag_of(b.p)) == std::min<size_t>(255, malloc_usable_size(b.p) - n);
         blocks.push_back(b);
@@ -115,7 +118,7 @@ int main() {
   CHECK(posix_memalign(&a, 4096, 10) == 0 && reinterpret_cast<uintptr_t>(a) % 4096 == 0 && tagged(a));
   free(a);
   for (size_t align : {size_t{64}, size_t{4096}, size_t{65536}, size_t{1} << 20}) {
-    void* big = aligned_alloc(align, 700000);  // with a mapping of its own
+    void* big = opaque(aligned_alloc(align, 700000));  // with a mapping of its own
     CHECK(reinterpret_cast<uintptr_t>(big) % align == 0 && tagged(big));
     memset(big, 1, malloc_usable_size(big));
     CHECK(tagged(big));

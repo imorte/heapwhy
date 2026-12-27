@@ -2,8 +2,10 @@
 """Builds zoo.cpp in many configurations, dumps its core and checks the result.
 
 Every configuration runs in its own directory, so they can run in parallel.
+Configurations that need a compiler or emulator that isn't installed are skipped,
+unless --all or HEAPWHY_E2E_ALL=1 is given.
 """
-import argparse, collections, concurrent.futures, json, os, platform, re, shutil, subprocess, sys
+import argparse, collections, concurrent.futures, functools, json, os, platform, re, shutil, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RUNTIME = os.path.join(HERE, "../../runtime/heapwhy_rt.c")
@@ -86,6 +88,20 @@ class Snapshot:
         return self._all
 
 
+def missing_tools(cfg):
+    compiler, arch, _, _ = cfg
+    cross = arch != HOST
+    need = ["clang", "clang++"] if compiler == "clang" else [] if cross else ["gcc", "g++"]
+    if cross:
+        need += [f"{arch}-linux-gnu-gcc", f"{arch}-linux-gnu-g++", f"qemu-{arch}"]
+    return [tool for tool in need if not shutil.which(tool)]
+
+
+@functools.lru_cache
+def clang_major():
+    return int(run(["clang++", "-dumpversion"]).stdout.split(".")[0])
+
+
 def build(cfg, tmp):
     compiler, arch, opt, tracked = cfg
     cross = arch != HOST
@@ -97,7 +113,10 @@ def build(cfg, tmp):
     exe = os.path.join(tmp, "zoo")
     run(cxx + ["-std=c++20", "-g", opt, "-pthread", os.path.join(HERE, "zoo.cpp"), "-o", exe])
     rt = os.path.join(tmp, "libheapwhy_rt.so")
-    cc = ["clang"] + ([f"--target={triple}"] if cross else [])
+    if compiler == "clang":
+        cc = ["clang"] + ([f"--target={triple}"] if cross else [])
+    else:
+        cc = [f"{triple}-gcc" if cross else "gcc"]
     run(cc + ["-O2", "-shared", "-fPIC", "-fvisibility=hidden", "-fno-builtin", "-Wall", "-Wextra", "-Werror",
               RUNTIME, "-o", rt])
     env = dict(os.environ)
@@ -110,7 +129,9 @@ def build(cfg, tmp):
     subprocess.run(cmd, cwd=tmp, env=env, capture_output=True, timeout=60)
     cores = [f for f in os.listdir(tmp) if f.startswith("core") or f.endswith(".core")]
     if len(cores) != 1:
-        raise RuntimeError(f"expected one core dump, got {os.listdir(tmp)}")
+        pattern = open("/proc/sys/kernel/core_pattern").read().strip()
+        raise RuntimeError(f"expected one core dump, got {os.listdir(tmp)}; kernel.core_pattern is '{pattern}', "
+                           "the test needs 'core', and 'ulimit -c unlimited'")
     return exe, os.path.join(tmp, cores[0])
 
 
@@ -134,9 +155,9 @@ def check(cfg, heapwhy, keep, round):
     problems = []
     counts = collections.Counter(s.names)
 
-    # Only the attribute that clang emits for optimised x86-64 code names the
+    # Only the attribute that clang 22 emits for optimised x86-64 code names the
     # type of objects that no typed pointer refers to.
-    attribute = compiler == "clang" and arch == "x86_64" and opt != "-O0" and tracked
+    attribute = compiler == "clang" and arch == "x86_64" and opt != "-O0" and tracked and clang_major() >= 22
     expected = dict(EXPECTED)
     if not attribute:
         del expected["Task"]  # held by a local variable of a thread
@@ -182,11 +203,22 @@ def main():
     ap.add_argument("--only", default="", help="substring of the configuration name")
     ap.add_argument("--plain", action="store_true", help="also test without the runtime")
     ap.add_argument("--repeat", type=int, default=1, help="address space layout differs from run to run")
+    ap.add_argument("--all", action="store_true", default=os.environ.get("HEAPWHY_E2E_ALL") == "1",
+                    help="fail instead of skipping when a compiler or emulator is missing")
     ap.add_argument("-j", type=int, default=6)
     args = ap.parse_args()
     configs = [(c, a, o, t) for c in ("clang", "gcc") for a in ("x86_64", "aarch64") for o in ("-O0", "-O2")
                for t in ((True, False) if args.plain else (True,))]
-    configs = [(c, r) for c in configs if args.only in config_name(c) for r in range(args.repeat)]
+    configs = [c for c in configs if args.only in config_name(c)]
+    if not args.all:
+        for c in configs:
+            if missing := missing_tools(c):
+                print(f"skip  {config_name(c)}: no {', '.join(missing)}")
+        configs = [c for c in configs if not missing_tools(c)]
+    if not configs:
+        print("nothing to test")
+        return 1
+    configs = [(c, r) for c in configs for r in range(args.repeat)]
     failed = 0
     with concurrent.futures.ThreadPoolExecutor(args.j) as pool:
         futures = {pool.submit(check, c, args.heapwhy, args.keep, r): config_name(c) for c, r in configs}
