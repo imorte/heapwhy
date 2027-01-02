@@ -139,6 +139,7 @@ class DebugInfo {
   void complete(TypeId id);
   std::vector<TypeId> template_args(Dwarf_Die* die);
   const Function* function_at(uint64_t pc) const;
+  Dwfl_Module* module_at(uint64_t addr) const;
   TypeId type_from_frame(Dwarf_Die* frame);
   std::optional<Dwarf_Die> allocating_class(Dwarf_Die* frame);
 
@@ -152,6 +153,7 @@ class DebugInfo {
 
   std::vector<ModuleSummary> modules_;
   std::vector<HeapRange> module_ranges_;
+  std::vector<Dwfl_Module*> module_handles_;  // parallel to module_ranges_
   std::vector<Function> functions_;
   std::unordered_set<uint64_t> folded_;  // entry points shared by several functions
   std::vector<Global> globals_;

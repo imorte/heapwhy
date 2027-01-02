@@ -216,6 +216,7 @@ void DebugInfo::load_modules(const CoreFile& core, const DebugInfoOptions& optio
         summary.name = main_file ? main_file : name ? name : "?";
         info->modules_.push_back(summary);
         info->module_ranges_.push_back({lo, hi});
+        info->module_handles_.push_back(mod);
         if (summary.has_dwarf) info->index_module(mod);
         return static_cast<int>(DWARF_CB_OK);
       },
@@ -482,8 +483,8 @@ namespace {
 // registers or computed on the fly, is not worth the trouble.
 class Expression {
  public:
-  Expression(Dwfl_Frame* frame, const Dwfl* dwfl, Dwarf_Addr pc, Dwarf_Addr bias)
-      : frame_(frame), dwfl_(const_cast<Dwfl*>(dwfl)), pc_(pc), bias_(bias) {}
+  Expression(Dwfl_Frame* frame, Dwfl_Module* module, Dwarf_Addr pc, Dwarf_Addr bias)
+      : frame_(frame), module_(module), pc_(pc), bias_(bias) {}
 
   struct Result {
     bool is_value = false;
@@ -558,9 +559,8 @@ class Expression {
   }
 
   std::optional<uint64_t> cfa() {
-    Dwfl_Module* mod = dwfl_addrmodule(dwfl_, pc_);
     Dwarf_Addr cfi_bias = 0;
-    for (Dwarf_CFI* cfi : {dwfl_module_eh_cfi(mod, &cfi_bias), dwfl_module_dwarf_cfi(mod, &cfi_bias)}) {
+    for (Dwarf_CFI* cfi : {dwfl_module_eh_cfi(module_, &cfi_bias), dwfl_module_dwarf_cfi(module_, &cfi_bias)}) {
       Dwarf_Frame* f = nullptr;
       if (!cfi || dwarf_cfi_addrframe(cfi, pc_ - cfi_bias, &f) != 0) continue;
       Dwarf_Op* ops;
@@ -574,7 +574,7 @@ class Expression {
   }
 
   Dwfl_Frame* frame_;
-  Dwfl* dwfl_;
+  Dwfl_Module* module_;
   Dwarf_Addr pc_, bias_;
 };
 
@@ -609,10 +609,10 @@ void DebugInfo::index_frame(Dwfl_Frame* frame, uint32_t tid) {
   if (!dwfl_frame_pc(frame, &pc, &activation)) return;
   if (!activation) --pc;
   const Function* fn = function_at(pc);
-  Dwfl_Module* mod = dwfl_addrmodule(dwfl_, pc);
+  Dwfl_Module* mod = module_at(pc);
   Dwarf_Addr bias;
   if (!fn || !mod || !dwfl_module_getdwarf(mod, &bias)) return;
-  Expression expression(frame, dwfl_, pc, bias);
+  Expression expression(frame, mod, pc, bias);
 
   // The innermost line; outer inlined frames are at their call lines.
   int line = 0;
@@ -897,8 +897,18 @@ TypeId DebugInfo::vtable_type(uint64_t vptr) {
   return v ? v->type : kNoType;
 }
 
+// libdwfl has a function for this, but it goes by the segments of the core
+// dump. qemu writes neighbouring mappings as one segment, and if that joins
+// the start of a module to something else, the function finds no module for
+// any address in it.
+Dwfl_Module* DebugInfo::module_at(uint64_t addr) const {
+  for (size_t i = 0; i < module_ranges_.size(); ++i)
+    if (addr >= module_ranges_[i].lo && addr < module_ranges_[i].hi) return module_handles_[i];
+  return nullptr;
+}
+
 std::string DebugInfo::module_name(uint64_t addr) const {
-  Dwfl_Module* mod = dwfl_addrmodule(dwfl_, addr);
+  Dwfl_Module* mod = module_at(addr);
   if (!mod) return "";
   const char* file = nullptr;
   const char* name = dwfl_module_info(mod, nullptr, nullptr, nullptr, nullptr, nullptr, &file, nullptr);
@@ -906,7 +916,7 @@ std::string DebugInfo::module_name(uint64_t addr) const {
 }
 
 std::string DebugInfo::symbol_name(uint64_t addr) const {
-  Dwfl_Module* mod = dwfl_addrmodule(dwfl_, addr);
+  Dwfl_Module* mod = module_at(addr);
   const char* name = mod ? dwfl_module_addrname(mod, addr) : nullptr;
   return name ? name : "";
 }
@@ -983,7 +993,7 @@ AllocSite DebugInfo::resolve(uint64_t return_pc, bool use_attribute) {
   site.pc = return_pc;
   uint64_t pc = return_pc - 1;  // inside the call instruction
 
-  Dwfl_Module* mod = dwfl_addrmodule(dwfl_, pc);
+  Dwfl_Module* mod = module_at(pc);
   Dwarf_Addr bias = 0;
   const Function* fn = mod && dwfl_module_getdwarf(mod, &bias) ? function_at(pc) : nullptr;
   if (!fn) {

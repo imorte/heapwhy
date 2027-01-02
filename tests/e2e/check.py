@@ -8,7 +8,7 @@ Every configuration runs in its own directory, so they can run in parallel.
 Configurations that need a compiler or emulator that isn't installed are skipped,
 unless --all or HEAPWHY_E2E_ALL=1 is given.
 """
-import argparse, collections, concurrent.futures, functools, json, os, platform, re, shutil, subprocess, sys
+import argparse, collections, concurrent.futures, functools, json, os, platform, re, shutil, struct, subprocess, sys
 
 # What a program is built with. `flags` are further ones for the compiler.
 Config = collections.namedtuple("Config", "compiler arch opt tracked flags", defaults=((),))
@@ -176,6 +176,27 @@ def build(cfg, tmp, program="zoo", halves=False):
     return exe, os.path.join(tmp, cores[0])
 
 
+def join_first_segment(exe, core):
+    """Lets the segment with the start of the program begin a page earlier, as if a mapping in front of it were a part
+    of the segment. qemu writes neighbouring mappings with the same rights as one segment, so this happens by chance.
+    lld puts the start of a program into a segment without code, which is the case that libdwfl gets wrong."""
+    head = open(exe, "rb").read(64)
+    with open(core, "r+b") as f:
+        ident = f.read(64)
+        table, = struct.unpack_from("<Q", ident, 32)
+        size, count = struct.unpack_from("<HH", ident, 54)
+        for at in range(table, table + size * count, size):
+            f.seek(at)
+            kind, flags, offset, addr, physical, in_file, in_memory, align = struct.unpack("<IIQQQQQQ", f.read(56))
+            f.seek(offset)
+            if kind == 1 and in_file >= 64 and f.read(64) == head:
+                f.seek(at)
+                f.write(struct.pack("<IIQQQQQQ", kind, flags, offset - 4096, addr - 4096, physical, in_file + 4096,
+                                    in_memory + 4096, align))
+                return
+    raise RuntimeError(f"the start of {exe} is not in {core}")
+
+
 def config_name(cfg):
     return f"{cfg.compiler}-{cfg.arch}{cfg.opt}-{'tracked' if cfg.tracked else 'plain'}{''.join(cfg.flags)}"
 
@@ -310,11 +331,17 @@ def summary_problems(heapwhy, exe, core, s, expected):
     return ["JSON: " + p for p in problems]
 
 
-def check(cfg, heapwhy, keep, round):
+def check_joined(cfg, heapwhy, keep, round):
+    return check(cfg, heapwhy, keep, round, joined=True)
+
+
+def check(cfg, heapwhy, keep, round, joined=False):
     compiler, arch, opt, tracked = cfg[:4]
-    name = config_name(cfg) + (f"#{round}" if round else "")
+    name = ("joined-" if joined else "") + config_name(cfg) + (f"#{round}" if round else "")
     tmp = fresh_directory(keep, name)
     exe, core = build(cfg, tmp)
+    if joined:
+        join_first_segment(exe, core)
     snap_path = os.path.join(tmp, "zoo.heapsnapshot")
     run([heapwhy, "export", "--exe", exe, core, snap_path])
     report = run([heapwhy, "report", "--exe", exe, "--rows", "60", core]).stdout
@@ -397,8 +424,10 @@ def main():
     # The compiler makes no difference to where blocks are.
     configs = ([(f, c) for f in (check, check_pools) for c in configs] + [(check, c) for c in type_units + lto] +
                [(check_halves, c) for c in configs if c.opt == "-O2"] +
+               [(check_joined, c) for c in lto if "-fuse-ld=lld" in c.flags] +
                [(check_layouts, c) for c in configs if c.compiler == "gcc" and c.opt == "-O2"])
-    prefix = {check: "", check_pools: "pools-", check_halves: "halves-", check_layouts: "layouts-"}
+    prefix = {check: "", check_pools: "pools-", check_halves: "halves-", check_joined: "joined-",
+              check_layouts: "layouts-"}
     configs = [(f, c, r) for f, c in configs if args.only in prefix[f] + config_name(c) for r in range(args.repeat)]
     if not configs:
         print("nothing to test")
