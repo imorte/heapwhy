@@ -9,9 +9,11 @@ Configurations that need a compiler or emulator that isn't installed are skipped
 unless --all or HEAPWHY_E2E_ALL=1 is given.
 """
 import argparse, collections, concurrent.futures, functools, json, os, platform, re, shutil, struct, subprocess, sys
+import time
 
-# What a program is built with. `flags` are further ones for the compiler.
-Config = collections.namedtuple("Config", "compiler arch opt tracked flags", defaults=((),))
+# What a program is built with. `flags` are further ones for the compiler. The
+# dump is written by the kernel when the program aborts, or by gdb.
+Config = collections.namedtuple("Config", "compiler arch opt tracked flags dump", defaults=((), "kernel"))
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RUNTIME = os.path.join(HERE, "../../runtime/heapwhy_rt.c")
@@ -49,7 +51,7 @@ EXPECTED = {
     "Trip[]": 25 + 15 + 5,
 }
 LEAKED = 50
-EXPECTED_LAYOUTS = {"Small": 60_000 + 7, "FromThread": 1000, "double[]": 40}
+EXPECTED_LAYOUTS = {"Small": 60_000 + 7, "FromThread": 1000, "double[]": 40, "Forged": 1}
 # What is not a pool in pools.cpp, although pointers lead into the middle of it.
 EXPECTED_BESIDE_POOLS = {"Row[]": 2, "Row*[]": 2, "double[]": 1, "Packet": 1, "Scratch": 1}
 # These only exist inside of pools. A block with such a name is a pool that got
@@ -123,7 +125,23 @@ def missing_tools(cfg):
     missing = [tool for tool in need if not shutil.which(tool)]
     if "-fuse-ld=lld" in cfg.flags and not missing and not has_lld():
         missing.append("lld")
+    if cfg.dump == "gdb" and not missing:
+        missing = [tool for tool in ("gdb", "gcore") if not shutil.which(tool)]
+        if not missing and not can_trace():
+            missing = ["permission to trace a process"]
     return missing
+
+
+@functools.lru_cache
+def can_trace():
+    """Containers and hardened systems may forbid gdb to attach to a process."""
+    victim = subprocess.Popen(["sleep", "60"])
+    try:
+        r = subprocess.run(["gdb", "-batch", "-p", str(victim.pid), "-ex", "detach"], capture_output=True, text=True)
+        return r.returncode == 0 and "ptrace" not in r.stderr
+    finally:
+        victim.kill()
+        victim.wait()
 
 
 @functools.lru_cache
@@ -167,7 +185,22 @@ def build(cfg, tmp, program="zoo", halves=False):
     if cross:
         cmd = [f"qemu-{arch}"] + (["-E", f"LD_PRELOAD={rt}"] if tracked else []) + [exe]
         env.pop("LD_PRELOAD", None)
-    subprocess.run(cmd, cwd=tmp, env=env, capture_output=True, timeout=60)
+    if cfg.dump == "gdb":
+        # What the README tells people to do: the program is running, and gcore attaches to it.
+        waiting = subprocess.Popen(cmd, cwd=tmp, env=env | {"ZOO_WAITS_FOR_GDB": "1"}, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL)
+        try:
+            stat = f"/proc/{waiting.pid}/stat"
+            for _ in range(600):  # until it has stopped
+                if open(stat).read().rsplit(")", 1)[1].split()[0] == "T":
+                    break
+                time.sleep(0.1)
+            run(["gcore", "-o", os.path.join(tmp, "core"), str(waiting.pid)])
+        finally:
+            waiting.kill()
+            waiting.wait()
+    else:
+        subprocess.run(cmd, cwd=tmp, env=env, capture_output=True, timeout=60)
     cores = [f for f in os.listdir(tmp) if f.startswith("core") or f.endswith(".core")]
     if len(cores) != 1:
         pattern = open("/proc/sys/kernel/core_pattern").read().strip()
@@ -201,7 +234,8 @@ def join_first_segment(exe, core):
 
 
 def config_name(cfg):
-    return f"{cfg.compiler}-{cfg.arch}{cfg.opt}-{'tracked' if cfg.tracked else 'plain'}{''.join(cfg.flags)}"
+    dump = "" if cfg.dump == "kernel" else "-" + cfg.dump
+    return f"{cfg.compiler}-{cfg.arch}{cfg.opt}-{'tracked' if cfg.tracked else 'plain'}{''.join(cfg.flags)}{dump}"
 
 
 def fresh_directory(keep, name):
@@ -222,6 +256,10 @@ def check_layouts(cfg, heapwhy, keep, round):
     problems = [f"{t}: {counts[t]} blocks instead of {want}" for t, want in EXPECTED_LAYOUTS.items() if counts[t] != want]
     if leaks.total() != 2:
         problems.append(f"{leaks.total()} leaked blocks instead of 2: {dict(leaks)}")
+    # A tag that was forged says that 16 of the 40 bytes are unused.
+    forged = [size for size, n in zip(s.sizes, s.names) if n == "Forged"]
+    if forged != [40]:
+        problems.append(f"the block with a forged tag has the size {forged} instead of 40")
     return name, problems
 
 
@@ -347,10 +385,10 @@ def check(cfg, heapwhy, keep, round, joined=False):
         join_first_segment(exe, core)
     snap_path = os.path.join(tmp, "zoo.heapsnapshot")
     run([heapwhy, "export", "--exe", exe, core, snap_path])
-    report = run([heapwhy, "report", "--exe", exe, "--rows", "60", core]).stdout
-    open(os.path.join(tmp, "report.txt"), "w").write(report)
+    report = run([heapwhy, "report", "--exe", exe, "--rows", "60", core])
+    open(os.path.join(tmp, "report.txt"), "w").write(report.stdout)
     s = Snapshot(snap_path)
-    problems = []
+    problems = [f"heapwhy complains: {report.stderr.strip()}"] if report.stderr else []
     counts = collections.Counter(s.names)
 
     # Only the attribute that clang 22 emits for optimised x86-64 code names the
@@ -416,16 +454,21 @@ def main():
     # before it inlines them.
     lto = [Config(c, a, "-O2", True, flags) for a in ("x86_64", "aarch64") for c, flags in
            (("gcc", ("-flto",)), ("clang", ("-flto", "-fuse-ld=lld")), ("clang", ("-flto=thin", "-fuse-ld=lld")))]
+    # gdb writes nothing about the code of a program into a dump, unless the
+    # file starts with it, and with lld it does not. gdb cannot attach to a
+    # program that runs in an emulator.
+    by_gdb = [Config("clang", HOST, "-O2", True, ("-fuse-ld=lld",), "gdb")]
     if not args.all:
         for c in configs:
             if missing := missing_tools(c):
                 print(f"skip  {config_name(c)}: no {', '.join(missing)}")
-        for c in lto:
+        for c in lto + by_gdb:
             if missing := missing_tools(c):
                 print(f"skip  {config_name(c)}: no {', '.join(missing)}")
-        configs, type_units, lto = ([c for c in group if not missing_tools(c)] for group in (configs, type_units, lto))
+        configs, type_units, lto, by_gdb = ([c for c in group if not missing_tools(c)]
+                                            for group in (configs, type_units, lto, by_gdb))
     # The compiler makes no difference to where blocks are.
-    configs = ([(f, c) for f in (check, check_pools) for c in configs] + [(check, c) for c in type_units + lto] +
+    configs = ([(f, c) for f in (check, check_pools) for c in configs] + [(check, c) for c in type_units + lto + by_gdb] +
                [(check_halves, c) for c in configs if c.opt == "-O2"] +
                [(check_joined, c) for c in lto if "-fuse-ld=lld" in c.flags] +
                [(check_layouts, c) for c in configs if c.compiler == "gcc" and c.opt == "-O2"])

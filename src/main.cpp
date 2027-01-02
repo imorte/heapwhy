@@ -121,12 +121,20 @@ int analyze(const std::string& command, int argc, char** argv) {
     std::fprintf(stderr, "heapwhy: warning: %s is truncated, results will be incomplete\n", args[0].c_str());
   DebugInfo debug(core, debug_options);
   lap("dwarf");
-  Heap heap = walk_glibc_heap(core, debug.module_ranges(), debug.instrumented());
+  Heap heap = walk_glibc_heap(core, debug.module_ranges(), debug.code_ranges(), debug.instrumented());
   lap("heap");
   if (heap.blocks.empty()) {
     std::fprintf(stderr, "heapwhy: no glibc heap found in %s\n", args[0].c_str());
     return 1;
   }
+  // The runtime marks every block. If most have no mark that holds, something
+  // went wrong, and the result is as good as without the runtime at best.
+  if (debug.instrumented() && heap.stats.tagged_blocks < heap.stats.live_blocks / 2)
+    std::fprintf(stderr,
+                 "heapwhy: warning: the program ran with libheapwhy_rt.so, but only %llu of %llu blocks have an "
+                 "allocation site that makes sense; sizes and types are less exact for the others\n",
+                 static_cast<unsigned long long>(heap.stats.tagged_blocks),
+                 static_cast<unsigned long long>(heap.stats.live_blocks));
   if (command == "evaluate") {
     print_evaluation(core, debug, heap, stdout);
     return 0;

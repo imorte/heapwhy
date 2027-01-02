@@ -4,6 +4,7 @@
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 #include "../runtime/tag.h"
 
@@ -26,8 +27,10 @@ struct Chunk {
 
 class Walker {
  public:
-  Walker(const CoreFile& core, const std::vector<HeapRange>& files, bool instrumented)
-      : core_(core), files_(files), instrumented_(instrumented) {}
+  Walker(const CoreFile& core, const std::vector<HeapRange>& files, std::vector<HeapRange> code, bool instrumented)
+      : core_(core), files_(files), code_(std::move(code)), instrumented_(instrumented) {
+    std::sort(code_.begin(), code_.end(), [](const HeapRange& a, const HeapRange& b) { return a.lo < b.lo; });
+  }
 
   Heap run() {
     const std::vector<Segment>& segments = core_.segments();
@@ -221,8 +224,7 @@ class Walker {
     auto tag = core_.read<uint64_t>(tag_addr);
     if (!tag || !hw_tag_valid(tag_addr, *tag)) return false;
     // One random word in 256 passes the check. Hardly any also names code.
-    const Segment* code = core_.find(hw_tag_caller(*tag) - 1);
-    if (!code || !code->executable) return false;
+    if (!is_code(hw_tag_caller(*tag) - 1)) return false;
     uint64_t slack = hw_tag_slack(*tag);
     uint64_t room = b->size - HW_TAG_SIZE;
     if (slack != HW_SLACK_UNKNOWN && slack > room) return false;
@@ -230,6 +232,17 @@ class Walker {
     b->exact = slack != HW_SLACK_UNKNOWN;
     b->size = b->exact ? room - slack : room;
     return true;
+  }
+
+  bool is_code(uint64_t addr) const {
+    // The modules come first. If a mapping is just what is in the file, gdb
+    // writes nothing about it into the dump, unless the file starts there.
+    // With ld.bfd the code is at the start of a program, with lld it is not.
+    auto next = std::upper_bound(code_.begin(), code_.end(), addr, [](uint64_t a, const HeapRange& r) { return a < r.lo; });
+    if (next != code_.begin() && addr < std::prev(next)->hi) return true;
+    // Code that belongs to no module, such as what a JIT compiler wrote.
+    const Segment* segment = core_.find(addr);
+    return segment && segment->executable;
   }
 
   void add_live(const HeapBlock& b, bool tagged) {
@@ -337,6 +350,7 @@ class Walker {
 
   const CoreFile& core_;
   const std::vector<HeapRange>& files_;
+  std::vector<HeapRange> code_;  // sorted
   const bool instrumented_;
   const std::byte* region_ = nullptr;
   uint64_t region_lo_ = 0, region_hi_ = 0;
@@ -365,8 +379,8 @@ bool Heap::owns(uint64_t addr) const {
 }
 
 Heap walk_glibc_heap(const CoreFile& core, const std::vector<HeapRange>& file_ranges,
-                     bool instrumented) {
-  return Walker(core, file_ranges, instrumented).run();
+                     const std::vector<HeapRange>& code_ranges, bool instrumented) {
+  return Walker(core, file_ranges, code_ranges, instrumented).run();
 }
 
 }  // namespace heapwhy

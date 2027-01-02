@@ -1,5 +1,6 @@
 // A program whose heap is known in advance. check.py lists what must be found.
 #include <atomic>
+#include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -179,5 +180,7 @@ int main() {
   keep(g_engines, g_cars, g_trucks, g_fleets, g_tanks, g_tank_engines, g_twins1, g_twins2, g_pointers,
        g_order_pointers, g_orders, g_sessions, g_recent, g_list, g_shapes, g_matrices, g_widgets, g_config, g_peer,
        g_jobs, g_queue, g_records, g_callback, g_payloads, g_samples, hidden::chain);
+  // gdb can only take a dump of a program that is still there.
+  if (std::getenv("ZOO_WAITS_FOR_GDB")) std::raise(SIGSTOP);
   std::abort();
 }

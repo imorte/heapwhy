@@ -48,9 +48,10 @@ struct Heap {
 };
 
 // `file_ranges` are address ranges known to be backed by loaded modules; they
-// are skipped. `instrumented` says whether the runtime was loaded, which makes
-// a missing tag meaningful.
+// are skipped. `code_ranges` are the parts of them that hold code: gdb leaves
+// such memory out of a dump. `instrumented` says whether the runtime was
+// loaded, which makes a missing tag meaningful.
 Heap walk_glibc_heap(const CoreFile& core, const std::vector<HeapRange>& file_ranges,
-                     bool instrumented);
+                     const std::vector<HeapRange>& code_ranges, bool instrumented);
 
 }  // namespace heapwhy

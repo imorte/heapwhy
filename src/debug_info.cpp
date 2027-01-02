@@ -2,6 +2,7 @@
 
 #include <dwarf.h>
 #include <fcntl.h>
+#include <gelf.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -217,6 +218,15 @@ void DebugInfo::load_modules(const CoreFile& core, const DebugInfoOptions& optio
         info->modules_.push_back(summary);
         info->module_ranges_.push_back({lo, hi});
         info->module_handles_.push_back(mod);
+        GElf_Addr elf_bias;
+        size_t headers = 0;
+        if (Elf* elf = dwfl_module_getelf(mod, &elf_bias); elf && elf_getphdrnum(elf, &headers) == 0) {
+          for (size_t i = 0; i < headers; ++i) {
+            GElf_Phdr header;
+            if (gelf_getphdr(elf, static_cast<int>(i), &header) && header.p_type == PT_LOAD && (header.p_flags & PF_X))
+              info->code_ranges_.push_back({header.p_vaddr + elf_bias, header.p_vaddr + elf_bias + header.p_memsz});
+          }
+        }
         if (summary.has_dwarf) info->index_module(mod);
         return static_cast<int>(DWARF_CB_OK);
       },

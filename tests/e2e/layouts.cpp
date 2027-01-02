@@ -9,8 +9,11 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <thread>
 #include <vector>
+
+#include "../../runtime/tag.h"
 
 struct Small { long value[12]; };
 struct FromThread { long value[4]; };
@@ -29,6 +32,21 @@ std::vector<void*> g_fillers;
 std::atomic<bool> g_running{false};
 
 constexpr size_t kStack = 256 << 10;
+
+// A block that the runtime never saw, with data at its end that passes for a
+// tag of the runtime: the check bits are right and the size it claims is
+// possible, but what should be the calling code is a variable of this program.
+struct Forged { long value[5]; };
+Forged* g_forged;
+extern "C" void* __libc_malloc(size_t);
+
+void forge() {
+  g_forged = static_cast<Forged*>(__libc_malloc(sizeof(Forged)));
+  auto block = reinterpret_cast<uint64_t>(g_forged);
+  uint64_t at = hw_block_end(block, reinterpret_cast<uint64_t*>(g_forged)[-1]) - HW_TAG_SIZE;
+  uint64_t tag = hw_tag_make(at, reinterpret_cast<uint64_t>(&g_forged), 16);
+  std::memcpy(reinterpret_cast<void*>(at), &tag, sizeof tag);
+}
 
 // Leaks two blocks, one of which points to the other, and puts a stack right
 // below the first. Pointers in a leaked block don't keep anything alive.
@@ -87,6 +105,8 @@ int main() {
     leave(rest);
     g_small.push_back(new Small{});  // needs a new piece
   }
+
+  forge();
 
   pthread_attr_t attributes;
   pthread_attr_init(&attributes);

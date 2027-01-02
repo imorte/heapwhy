@@ -95,6 +95,8 @@ class DebugInfo {
   const std::vector<Global>& globals() const { return globals_; }
   const std::vector<Local>& locals() const { return locals_; }
   const std::vector<HeapRange>& module_ranges() const { return module_ranges_; }
+  // The parts of the modules that hold code, according to the files themselves.
+  const std::vector<HeapRange>& code_ranges() const { return code_ranges_; }
   bool instrumented() const { return instrumented_; }
 
   std::string module_name(uint64_t addr) const;
@@ -154,6 +156,7 @@ class DebugInfo {
   std::vector<ModuleSummary> modules_;
   std::vector<HeapRange> module_ranges_;
   std::vector<Dwfl_Module*> module_handles_;  // parallel to module_ranges_
+  std::vector<HeapRange> code_ranges_;
   std::vector<Function> functions_;
   std::unordered_set<uint64_t> folded_;  // entry points shared by several functions
   std::vector<Global> globals_;
