@@ -19,6 +19,7 @@ struct HeapBlock {
   uint64_t caller = 0;      // return address of the allocation, 0 if unknown
   uint64_t chunk_size = 0;  // what the allocator really spent on it
   bool exact = false;
+  bool mapped = false;      // has a mapping of its own, so it ends with the page
 };
 
 struct HeapRange {

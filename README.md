@@ -109,6 +109,12 @@ Blocks that are still unknown get their type from vtable pointers, from typed
 pointers that lead to them (globals, locals, fields of other blocks), or from
 other blocks allocated by the same `new`.
 
+A typed pointer to the start of a block may just as well point to the first
+object in a memory pool. If other pointers lead to places in the block where that
+type has nothing of the kind, or if the buffer of a container is only a part of
+the block, heapwhy takes the type back and shows the block as
+`(pool from <function>)`.
+
 Compilers and linkers sometimes merge functions with identical code, so an address
 inside `allocator<double>` may really be a call from `allocator<Foo*>`. If the
 pointers in the heap disagree with an allocation site, heapwhy ignores the site.
@@ -137,8 +143,10 @@ open an issue with the numbers you get.
 - jemalloc, tcmalloc, mimalloc and musl are not supported.
 - Tested with glibc 2.39 and 2.44 on x86-64 and aarch64, and with 2.31 and 2.36 on
   aarch64 only.
-- A memory pool shows up as one big block. It may even get the type of the first
-  object in it, which happens with `std::pmr`.
+- A memory pool shows up as one big block, and the objects inside of it are not
+  listed. A pool that holds objects of a single type without gaps between them
+  looks like an array of that type. Without `heapwhy run`, so does a chunk with
+  only one object in it.
 - If the program replaces `operator new` or links libstdc++ statically, the saved
   addresses are useless. In our test program 72% of blocks still got a type.
 - libc++ works less well than libstdc++ (86% of blocks typed in the same test).

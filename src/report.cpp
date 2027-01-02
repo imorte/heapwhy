@@ -247,6 +247,9 @@ void print_report(const Analysis& a, const ReportOptions& options, std::FILE* ou
   if (t.distrusted_sites)
     std::fprintf(out, "  %s allocation sites were ignored, because their code is shared by several types\n",
                  with_commas(t.distrusted_sites).c_str());
+  if (t.pool_blocks)
+    std::fprintf(out, "  %s blocks with %s are memory pools: the objects inside of them are not told apart\n",
+                 with_commas(t.pool_blocks).c_str(), human_bytes(t.pool_bytes).c_str());
 
   NameTable names(a.graph);
   DominatorTree tree(a.graph);
@@ -358,7 +361,8 @@ bool print_explanation(const Analysis& a, const std::string& query, const Report
     const BlockType& bt = a.typing.blocks()[static_cast<size_t>(b)];
     std::fprintf(out, "0x%" PRIx64 "  %s\n", block.addr, names.names[names.of_node[node]].c_str());
     std::fprintf(out, "  %s, keeps %s alive\n", human_bytes(block.size).c_str(), human_bytes(g.retained()[node]).c_str());
-    std::fprintf(out, "  type known from: %s\n", origin_name(bt.origin));
+    if (bt.pool) std::fprintf(out, "  a memory pool: pointers lead to separate objects inside of it\n");
+    else std::fprintf(out, "  type known from: %s\n", origin_name(bt.origin));
     if (std::string s = where(a.typing.sites()[bt.site]); !s.empty()) std::fprintf(out, "  allocated in %s\n", s.c_str());
     std::fprintf(out, "  %s\n", g.leaked(node) ? "nothing refers to it:" : "alive because:");
     print_path(a, node, names, out);
