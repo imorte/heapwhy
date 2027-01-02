@@ -188,11 +188,14 @@ def join_first_segment(exe, core):
         for at in range(table, table + size * count, size):
             f.seek(at)
             kind, flags, offset, addr, physical, in_file, in_memory, align = struct.unpack("<IIQQQQQQ", f.read(56))
-            f.seek(offset)
-            if kind == 1 and in_file >= 64 and f.read(64) == head:
-                f.seek(at)
-                f.write(struct.pack("<IIQQQQQQ", kind, flags, offset - 4096, addr - 4096, physical, in_file + 4096,
-                                    in_memory + 4096, align))
+            for page in range(0, in_file - 63 if kind == 1 else 0, 4096):
+                f.seek(offset + page)
+                if f.read(64) != head:
+                    continue
+                if page == 0:  # otherwise qemu has done it already
+                    f.seek(at)
+                    f.write(struct.pack("<IIQQQQQQ", kind, flags, offset - 4096, addr - 4096, physical, in_file + 4096,
+                                        in_memory + 4096, align))
                 return
     raise RuntimeError(f"the start of {exe} is not in {core}")
 
