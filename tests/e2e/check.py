@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """Builds zoo.cpp in many configurations, dumps its core and checks the result.
-layouts.cpp does the same for heaps that are laid out in unusual ways, and
-pools.cpp for blocks in which the program places objects of its own.
+layouts.cpp does the same for heaps that are laid out in unusual ways,
+pools.cpp for blocks in which the program places objects of its own, and
+halves.cpp for a program that has debug info for a part of it only.
 
 Every configuration runs in its own directory, so they can run in parallel.
 Configurations that need a compiler or emulator that isn't installed are skipped,
 unless --all or HEAPWHY_E2E_ALL=1 is given.
 """
 import argparse, collections, concurrent.futures, functools, json, os, platform, re, shutil, subprocess, sys
+
+# What a program is built with. `flags` are further ones for the compiler.
+Config = collections.namedtuple("Config", "compiler arch opt tracked flags", defaults=((),))
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RUNTIME = os.path.join(HERE, "../../runtime/heapwhy_rt.c")
@@ -45,6 +49,9 @@ EXPECTED_BESIDE_POOLS = {"Row[]": 2, "Row*[]": 2, "double[]": 1, "Packet": 1, "S
 # These only exist inside of pools. A block with such a name is a pool that got
 # the type of the first object in it.
 POOLED = ("Particle", "Sample", "Label", "Shape", "Circle", "Link", "int")
+# halves.cpp: the objects that contain an Engine, which has no debug info.
+EXPECTED_AROUND_ENGINES = {"Car": 100, "Boat": 40, "Garage": 1}
+ENGINES = 100 + 40 + 3
 
 
 def run(cmd, **kw):
@@ -102,7 +109,7 @@ class Snapshot:
 
 
 def missing_tools(cfg):
-    compiler, arch, _, _ = cfg
+    compiler, arch = cfg.compiler, cfg.arch
     cross = arch != HOST
     need = ["clang", "clang++"] if compiler == "clang" else [] if cross else ["gcc", "g++"]
     if cross:
@@ -115,16 +122,22 @@ def clang_major():
     return int(run(["clang++", "-dumpversion"]).stdout.split(".")[0])
 
 
-def build(cfg, tmp, program="zoo"):
-    compiler, arch, opt, tracked = cfg
+def build(cfg, tmp, program="zoo", halves=False):
+    compiler, arch, opt, tracked = cfg[:4]
     cross = arch != HOST
     triple = f"{arch}-linux-gnu"
     if compiler == "clang":
         cxx = ["clang++"] + ([f"--target={triple}"] if cross else [])
     else:
         cxx = [f"{triple}-g++" if cross else "g++"]
-    exe = os.path.join(tmp, program)
-    run(cxx + ["-std=c++20", "-g", opt, "-pthread", os.path.join(HERE, program + ".cpp"), "-o", exe])
+    exe, source = os.path.join(tmp, program), os.path.join(HERE, program + ".cpp")
+    cxx += ["-std=c++20", opt, "-pthread", *cfg.flags]
+    if halves:
+        for obj, flags in (("with.o", ["-g"]), ("without.o", ["-DWITHOUT_DEBUG_INFO"])):
+            run(cxx + flags + ["-c", source, "-o", os.path.join(tmp, obj)])
+        run(cxx + [os.path.join(tmp, "with.o"), os.path.join(tmp, "without.o"), "-o", exe])
+    else:
+        run(cxx + ["-g", source, "-o", exe])
     rt = os.path.join(tmp, "libheapwhy_rt.so")
     if compiler == "clang":
         cc = ["clang"] + ([f"--target={triple}"] if cross else [])
@@ -149,8 +162,7 @@ def build(cfg, tmp, program="zoo"):
 
 
 def config_name(cfg):
-    compiler, arch, opt, tracked = cfg
-    return f"{compiler}-{arch}{opt}-{'tracked' if tracked else 'plain'}"
+    return f"{cfg.compiler}-{cfg.arch}{cfg.opt}-{'tracked' if cfg.tracked else 'plain'}{''.join(cfg.flags)}"
 
 
 def fresh_directory(keep, name):
@@ -174,8 +186,32 @@ def check_layouts(cfg, heapwhy, keep, round):
     return name, problems
 
 
+def check_halves(cfg, heapwhy, keep, round):
+    name = "halves-" + config_name(cfg) + (f"#{round}" if round else "")
+    tmp = fresh_directory(keep, name)
+    exe, core = build(cfg, tmp, "halves", halves=True)
+    snap_path = os.path.join(tmp, "halves.heapsnapshot")
+    run([heapwhy, "export", "--exe", exe, core, snap_path])
+    open(os.path.join(tmp, "report.txt"), "w").write(run([heapwhy, "report", "--exe", exe, "--rows", "60", core]).stdout)
+    s = Snapshot(snap_path)
+    counts = collections.Counter(s.names)
+    problems = [f"{t}: {counts[t]} blocks instead of {want}" for t, want in EXPECTED_AROUND_ENGINES.items()
+                if counts[t] != want]
+    # What an engine owns is only reachable through the engine: its counters,
+    # the buffer of its parts, and the label of each part.
+    if s.leaked():
+        problems.append(f"{s.leaked().total()} leaked blocks: {s.leaked().most_common(4)}")
+    owned = sum(s.retained(s.names.index(v)) for v in ("g_cars", "g_boats", "g_garage"))
+    engine, label = 8 + 24 + 8, 46 + 1
+    least = (ENGINES * (7 * 8 + 5 * (16 + 24) + 5 * label) + 100 * (8 + engine + 8 + 24) + 40 * (engine + 8 + 24) +
+             8 + 3 * engine + 24)
+    if owned < least:
+        problems.append(f"the cars, the boats and the garage retain {owned} bytes instead of at least {least}")
+    return name, problems
+
+
 def check_pools(cfg, heapwhy, keep, round):
-    tracked = cfg[3]
+    tracked = cfg.tracked
     name = "pools-" + config_name(cfg) + (f"#{round}" if round else "")
     tmp = fresh_directory(keep, name)
     exe, core = build(cfg, tmp, "pools")
@@ -260,7 +296,7 @@ def summary_problems(heapwhy, exe, core, s, expected):
 
 
 def check(cfg, heapwhy, keep, round):
-    compiler, arch, opt, tracked = cfg
+    compiler, arch, opt, tracked = cfg[:4]
     name = config_name(cfg) + (f"#{round}" if round else "")
     tmp = fresh_directory(keep, name)
     exe, core = build(cfg, tmp)
@@ -325,17 +361,22 @@ def main():
     args = ap.parse_args()
     # The programs run in directories of their own.
     args.heapwhy, args.keep = os.path.abspath(args.heapwhy), os.path.abspath(args.keep)
-    configs = [(c, a, o, t) for c in ("clang", "gcc") for a in ("x86_64", "aarch64") for o in ("-O0", "-O2")
+    configs = [Config(c, a, o, t) for c in ("clang", "gcc") for a in ("x86_64", "aarch64") for o in ("-O0", "-O2")
                for t in ((True, False) if args.plain else (True,))]
+    # Classes in type units, which DWARF 4 and 5 store in different places.
+    type_units = [Config(c, a, "-O2", True, (f"-gdwarf-{v}", "-fdebug-types-section"))
+                  for c in ("clang", "gcc") for a in ("x86_64", "aarch64") for v in (4, 5)]
     if not args.all:
         for c in configs:
             if missing := missing_tools(c):
                 print(f"skip  {config_name(c)}: no {', '.join(missing)}")
         configs = [c for c in configs if not missing_tools(c)]
+        type_units = [c for c in type_units if not missing_tools(c)]
     # The compiler makes no difference to where blocks are.
-    configs = ([(f, c) for f in (check, check_pools) for c in configs] +
-               [(check_layouts, c) for c in configs if c[0] == "gcc" and c[2] == "-O2"])
-    prefix = {check: "", check_pools: "pools-", check_layouts: "layouts-"}
+    configs = ([(f, c) for f in (check, check_pools) for c in configs] + [(check, c) for c in type_units] +
+               [(check_halves, c) for c in configs if c.opt == "-O2"] +
+               [(check_layouts, c) for c in configs if c.compiler == "gcc" and c.opt == "-O2"])
+    prefix = {check: "", check_pools: "pools-", check_halves: "halves-", check_layouts: "layouts-"}
     configs = [(f, c, r) for f, c in configs if args.only in prefix[f] + config_name(c) for r in range(args.repeat)]
     if not configs:
         print("nothing to test")

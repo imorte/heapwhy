@@ -150,6 +150,7 @@ class Typing {
   void flatten(TypeId type, uint64_t base, const std::string& path, Scope scope,
                std::vector<Slot>* out);
   void add_guesses(uint64_t base, uint64_t size, const std::string& path, std::vector<Slot>* out);
+  bool opaque(TypeId id);
   uint32_t label(const std::string& text);
   TypeId node_type(TypeId container);
 

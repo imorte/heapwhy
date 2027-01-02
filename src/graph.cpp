@@ -306,7 +306,7 @@ void Graph::build() {
     const HeapBlock& b = heap_.blocks[i];
     const BlockType& bt = typing_.blocks()[i];
     out.clear();
-    if (bt.type == kNoType) {
+    if (bt.type == kNoType || debug_.type(bt.type).incomplete) {
       scan_words(b.addr, b.addr + b.size, &out);
     } else {
       uint64_t size = debug_.type(bt.type).size;

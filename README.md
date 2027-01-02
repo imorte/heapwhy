@@ -178,6 +178,11 @@ type has nothing of the kind, or if the buffer of a container is only a part of
 the block, heapwhy takes the type back and shows the block as
 `(pool from <function>)`.
 
+The debug info may have no more of a class than its name, for example if it is
+defined in a library that was built without `-g`. An object of such a class can
+still be a member of one that is known. heapwhy then takes every word in its
+place for a possible pointer, so that what it owns is not reported as leaked.
+
 Compilers and linkers sometimes merge functions with identical code, so an address
 inside `allocator<double>` may really be a call from `allocator<Foo*>`. If the
 pointers in the heap disagree with an allocation site, heapwhy ignores the site.

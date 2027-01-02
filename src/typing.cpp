@@ -392,6 +392,14 @@ const std::vector<Slot>& Typing::slots(TypeId type) {
   return slots_.emplace(type, std::move(out)).first->second;
 }
 
+// A class of which the debug info has no more than the name, or an array of
+// them. It has no size and no members, but the object around it has room for it.
+bool Typing::opaque(TypeId id) {
+  const Type* t = &debug_.type(id);
+  while (t->kind == Kind::Array) t = &debug_.type(t->elem);
+  return t->incomplete;
+}
+
 void Typing::add_guesses(uint64_t base, uint64_t size, const std::string& path,
                          std::vector<Slot>* out) {
   for (uint64_t at = (base + 7) & ~7ull; at + 8 <= base + size && out->size() < kMaxSlots; at += 8)
@@ -436,6 +444,7 @@ void Typing::flatten(TypeId id, uint64_t base, const std::string& path, Scope sc
       const Member* only = nullptr;
       bool ambiguous = false;
       for (const Member& m : t.members) {
+        ambiguous = ambiguous || opaque(m.type);
         if (debug_.type(m.type).size <= 1) continue;
         ambiguous = ambiguous || only;
         only = &m;
@@ -463,6 +472,14 @@ void Typing::flatten(TypeId id, uint64_t base, const std::string& path, Scope sc
       for (const Member& m : t.members) {
         std::string sub = path;
         if (!m.is_base && !m.name.empty() && !is_reserved(m.name)) sub += "." + m.name;
+        if (opaque(m.type)) {
+          // Anything up to the next member may be a pointer.
+          uint64_t end = t.size;
+          for (const Member& next : t.members)
+            if (next.offset > m.offset) end = std::min(end, next.offset);
+          if (end > m.offset) add_guesses(base + m.offset, end - m.offset, sub, out);
+          continue;
+        }
         Scope inner = scope;
         if (standard && is_observer_member(t.name, m.name, scope.tree_header)) inner.context = Context::Observer;
         size_t first = out->size();

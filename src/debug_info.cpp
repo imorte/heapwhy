@@ -89,6 +89,12 @@ void for_each_child(Dwarf_Die* parent, F&& f) {
   } while (dwarf_siblingof(&child, &child) == 0);
 }
 
+// What a declaration stands for if the type is defined in a type unit.
+std::optional<Dwarf_Die> definition_in_type_unit(Dwarf_Die* declaration) {
+  auto defined = attr_die(declaration, DW_AT_signature);
+  return defined && defined->addr != declaration->addr ? defined : std::nullopt;
+}
+
 bool is_type_scope(int tag) {
   return tag == DW_TAG_class_type || tag == DW_TAG_structure_type || tag == DW_TAG_union_type;
 }
@@ -237,14 +243,29 @@ void DebugInfo::load_symbols(Dwfl_Module* mod) {
 }
 
 void DebugInfo::index_module(Dwfl_Module* mod) {
+  auto index_unit = [&](Dwarf_Die* unit, Dwarf_Addr bias) {
+    // In C, and only there, unrelated types may share a name.
+    int lang = dwarf_srclang(unit);
+    bool is_c = lang == DW_LANG_C89 || lang == DW_LANG_C || lang == DW_LANG_C99 || lang == DW_LANG_C11;
+    index_children(unit, {"", is_c}, bias, false);
+  };
+  std::unordered_set<const void*> indexed;
   Dwarf_Die* cu = nullptr;
   Dwarf_Addr bias = 0;
   while ((cu = dwfl_module_nextcu(mod, cu, &bias))) {
-    // In C, and only there, unrelated types may share a name.
-    int lang = dwarf_srclang(cu);
-    bool is_c = lang == DW_LANG_C89 || lang == DW_LANG_C || lang == DW_LANG_C99 || lang == DW_LANG_C11;
-    index_children(cu, {"", is_c}, bias, false);
+    indexed.insert(cu->addr);
+    index_unit(cu, bias);
   }
+
+  // With -fdebug-types-section a class is defined in a type unit of its own,
+  // and the compilation units only declare it. DWARF 4 keeps those units in a
+  // section that the loop above does not go through.
+  Dwarf* dwarf = dwfl_module_getdwarf(mod, &bias);
+  Dwarf_CU* unit = nullptr;
+  Dwarf_Die die;
+  uint8_t unit_type;
+  while (dwarf && dwarf_get_units(dwarf, unit, &unit, nullptr, &unit_type, &die, nullptr) == 0)
+    if (unit_type == DW_UT_type && indexed.insert(die.addr).second) index_unit(&die, bias);
 }
 
 void DebugInfo::index_children(Dwarf_Die* parent, const Scope& scope, Dwarf_Addr bias,
@@ -267,20 +288,32 @@ void DebugInfo::index_children(Dwarf_Die* parent, const Scope& scope, Dwarf_Addr
       case DW_TAG_union_type:
       case DW_TAG_enumeration_type: {
         const char* raw = dwarf_diename(die);
+        // clang declares a class from a type unit without its name.
+        if (auto defined = raw ? std::nullopt : definition_in_type_unit(die)) raw = dwarf_diename(&*defined);
         bool local = scope.local;
-        std::string name;
-        if (raw && !std::string_view(raw).starts_with("<lambda")) {
-          name = raw;
+        std::string full;
+        if (auto declared = attr_die(die, DW_AT_specification)) {
+          // Defined outside of the scope that it was declared in, which is the
+          // one it belongs to: a nested class that is defined later, and every
+          // class that GCC puts into a type unit.
+          if (auto it = die_names_.find(declared->addr); it != die_names_.end()) {
+            full = it->second.substr(0, it->second.find('\n'));
+            local = full.size() != it->second.size();
+          }
+        }
+        if (!full.empty()) {
+          // Named already.
+        } else if (raw && !std::string_view(raw).starts_with("<lambda")) {
+          full = qualify(raw);
         } else {
           bool lambda = raw != nullptr;
           for_each_child(die, [&](Dwarf_Die* c) {
             const char* n = dwarf_tag(c) == DW_TAG_subprogram ? dwarf_diename(c) : nullptr;
             lambda = lambda || (n && std::string_view(n).starts_with("operator()"));
           });
-          name = (lambda ? "{lambda@" : "{unnamed@") + source_position(die) + "}";
+          full = qualify((lambda ? "{lambda@" : "{unnamed@") + source_position(die) + "}");
           local = true;
         }
-        std::string full = qualify(name);
         if (is_type_scope(tag)) {
           if (!attr_flag(die, DW_AT_declaration)) definitions_.try_emplace(full, *die);
           index_children(die, {full, local}, bias, true);
@@ -412,6 +445,7 @@ void DebugInfo::link_vtables() {
         if (vtables_[i].type != kNoType) continue;
         Type t;
         t.kind = Kind::Struct;
+        t.incomplete = true;
         t.name = demangle(vtables_[i].symbol).substr(11);
         auto [it, inserted] = named_types_.try_emplace(t.name, kNoType);
         if (inserted) it->second = add_type(t);
@@ -659,6 +693,11 @@ TypeId DebugInfo::from_die(Dwarf_Die die) {
     die = *next;
   }
   if (auto it = die_types_.find(die.addr); it != die_types_.end()) return it->second;
+  if (auto defined = definition_in_type_unit(&die)) {
+    TypeId id = from_die(*defined);
+    die_types_.emplace(die.addr, id);
+    return id;
+  }
 
   TypeId id = kNoType;
   int tag = dwarf_tag(&die);
@@ -761,6 +800,7 @@ TypeId DebugInfo::struct_from_die(Dwarf_Die* die, Kind kind) {
     t.kind = kind;
     t.name = name;
     t.size = size;
+    t.incomplete = !defined;
     it->second = add_type(std::move(t));
     if (defined) layouts_.emplace(it->second, Definition{def, false});
   }
@@ -890,7 +930,10 @@ TypeId DebugInfo::type_from_frame(Dwarf_Die* frame) {
     args = template_args(&decl);
   } else if (is_allocating_method(base)) {
     auto cls = method_class_.find(decl.addr);
-    if (cls != method_class_.end()) args = template_args(&cls->second);
+    if (cls != method_class_.end()) {
+      Dwarf_Die of = definition_in_type_unit(&cls->second).value_or(cls->second);
+      args = template_args(&of);
+    }
   }
   if (args.empty()) return kNoType;
   TypeId id = args[0];
