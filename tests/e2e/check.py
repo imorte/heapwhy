@@ -215,6 +215,50 @@ def check_pools(cfg, heapwhy, keep, round):
     return name, problems
 
 
+def summary_problems(heapwhy, exe, core, s, expected):
+    """The JSON report: the expected objects are in it, its numbers add up, and they agree with the snapshot."""
+    def load(*options):
+        return json.loads(run([heapwhy, "report", "--json", "--exe", exe, *options, core]).stdout)
+
+    def nodes(node, depth=0):
+        yield node, depth
+        for child in node.get("children", []):
+            yield from nodes(child, depth + 1)
+
+    d, pruned = load(), load("--depth", "1", "--min-share", "5")
+    live = d["heap"]["live_bytes"]
+    counts = collections.Counter()
+    for t in d["types"]:
+        counts[canonical(t["name"])] += t["blocks"]
+    problems = [f"{t}: {counts[t]} blocks instead of {want}" for t, want in expected.items() if counts[t] != want]
+    if d["format"] != 1 or pruned["types"] != d["types"]:
+        problems.append("the format or the types are not what they should be")
+    if not sum(t["own"] for t in d["types"]) == live == d["tree"]["retained"] == sum(s.sizes):
+        problems.append("the types, the tree and the snapshot disagree about the size of the heap")
+    if counts.total() != d["heap"]["live_blocks"] or d["leaked"]["blocks"] != s.leaked().total():
+        problems.append("the types and the snapshot disagree about the number of blocks")
+
+    # Pruning: by default at 0.1% of the heap and 8 levels. What is cut off is
+    # in a node of its own, so every node retains what it has and what its
+    # children retain.
+    for tree, levels, share in ((d["tree"], 8, (1, 10)), (pruned["tree"], 1, (5, 1))):
+        for node, depth in nodes(tree):
+            children, other = node.get("children", []), node["kind"] == "other"
+            if node["retained"] != node["own"] + sum(c["retained"] for c in children):
+                problems.append(f"{node['name']} at level {depth} does not retain the sum of its parts")
+            small = depth > 0 and node["retained"] * 100 * share[1] < share[0] * live
+            if depth > levels + other or (other and children) or (small and not other):
+                problems.append(f"{node['name']} at level {depth} should have been cut off")
+    if {depth for n, depth in nodes(pruned["tree"]) if n["kind"] == "other"} != {1, 2}:
+        problems.append("with one level and 5% of the heap, small nodes and those further down should be cut off")
+
+    # A retained size of the tree against the definition.
+    samples = [n for n in d["tree"]["children"] if n["name"] == "g_samples"]
+    if len(samples) != 1 or samples[0]["kind"] != "global" or samples[0]["retained"] != s.retained(s.names.index("g_samples")):
+        problems.append(f"g_samples is {samples}")
+    return ["JSON: " + p for p in problems]
+
+
 def check(cfg, heapwhy, keep, round):
     compiler, arch, opt, tracked = cfg
     name = config_name(cfg) + (f"#{round}" if round else "")
@@ -240,6 +284,7 @@ def check(cfg, heapwhy, keep, round):
     for type_name, want in expected.items():
         if counts[type_name] != want:
             problems.append(f"{type_name}: {counts[type_name]} blocks instead of {want}")
+    problems += summary_problems(heapwhy, exe, core, s, expected)
     if counts["Temp"] or counts["Temp[]"]:
         problems.append(f"{counts['Temp']} freed Temp objects are shown as live")
 

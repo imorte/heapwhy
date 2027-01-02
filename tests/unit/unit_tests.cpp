@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <random>
 #include <string>
 #include <vector>
@@ -7,6 +8,7 @@
 #include "../../runtime/tag.h"
 #include "graph.h"
 #include "names.h"
+#include "summary.h"
 
 using namespace heapwhy;
 
@@ -179,12 +181,56 @@ static void test_long_chain() {
   CHECK(ok);
 }
 
+static void test_json() {
+  CHECK_EQ(json_string("Foo<\"a\\b\">"), R"("Foo<\"a\\b\">")");
+  CHECK_EQ(json_string(std::string("a\n\0b\x7f", 5)), R"("a\u000a\u0000b\u007f")");
+  // UTF-8 stays as it is: two, three and four bytes.
+  CHECK_EQ(json_string("gr\xc3\xbc\xc3\x9f \xe2\x82\xac \xf0\x9f\x98\x80"),
+           "\"gr\xc3\xbc\xc3\x9f \xe2\x82\xac \xf0\x9f\x98\x80\"");
+  // Everything else would make the document unreadable: a byte of Latin-1, a
+  // sequence that ends early, an overlong form, half of a surrogate pair, and
+  // a code point that does not exist.
+  CHECK_EQ(json_string("caf\xe9"), R"("caf\ufffd")");
+  CHECK_EQ(json_string("a\x80z"), R"("a\ufffdz")");
+  CHECK_EQ(json_string("\xe2\x82"), R"("\ufffd\ufffd")");
+  CHECK_EQ(json_string("\xc0\xaf"), R"("\ufffd\ufffd")");
+  CHECK_EQ(json_string("\xed\xa0\x80"), R"("\ufffd\ufffd\ufffd")");
+  CHECK_EQ(json_string("\xf4\x90\x80\x80"), R"("\ufffd\ufffd\ufffd\ufffd")");
+
+  Summary s;
+  s.tree.name = "(root)";
+  s.tree.kind = Summary::Node::Kind::Root;
+  s.tree.retained = 48;
+  Summary::Node child;
+  child.name = "Quote<'\"'>";
+  child.field = ".a\tb";
+  child.objects = 2;
+  child.own = child.retained = 48;
+  s.tree.children.push_back(child);
+  s.types.push_back({"Quote<'\"'>", 2, 48, 48});
+
+  char* text = nullptr;
+  size_t size = 0;
+  std::FILE* f = open_memstream(&text, &size);
+  write_json(s, f);
+  std::fclose(f);
+  std::string json(text, size);
+  std::free(text);
+  CHECK(json.starts_with("{\"format\":1,"));
+  CHECK(json.find(R"({"name":"Quote<'\"'>","blocks":2,"own":48,"retained":48})") != std::string::npos);
+  CHECK(json.find(R"({"name":"Quote<'\"'>","kind":"type","field":".a\u0009b","objects":2,"own":48,"retained":48})") !=
+        std::string::npos);
+  // What does not apply to a node is left out.
+  CHECK(json.find(R"j({"name":"(root)","kind":"root","objects":0,"own":0,"retained":48,"children":[)j") != std::string::npos);
+}
+
 int main() {
   test_tag();
   test_names();
   test_dominators();
   test_ownership();
   test_long_chain();
+  test_json();
   if (g_failures) std::printf("%d check(s) failed\n", g_failures);
   else std::printf("all unit tests passed\n");
   return g_failures ? 1 : 0;

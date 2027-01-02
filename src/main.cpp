@@ -22,6 +22,7 @@ constexpr const char* kUsage =
 
   heapwhy run <program> [args...]        run a program with allocation tracking
   heapwhy report <core>                  types, retained sizes, leaks
+  heapwhy report --json <core>           the same for other programs to read
   heapwhy explain <core> <type|0xaddress>
                                          why an object is still alive
   heapwhy export <core> <file.heapsnapshot>
@@ -33,6 +34,11 @@ options for all commands that read a core:
   --sysroot <dir>    look for shared libraries below this directory
   --rows <n>         length of the tables (default 20)
   --timing           print how long each phase took
+
+options for report:
+  --depth <n>        levels of the tree of owners (default 8)
+  --min-share <p>    what keeps less than p percent of the heap alive gets no
+                     line of its own in that tree (default 0.1)
 )";
 
 int usage_error(const std::string& message) {
@@ -66,18 +72,33 @@ int run(int argc, char** argv) {
 int analyze(const std::string& command, int argc, char** argv) {
   DebugInfoOptions debug_options;
   ReportOptions report_options;
-  bool timing = false;
+  SummaryOptions summary_options;
+  bool timing = false, json = false;
   std::vector<std::string> args;
   for (int i = 0; i < argc; ++i) {
     std::string arg = argv[i];
     if (arg == "--timing") {
       timing = true;
-    } else if (arg == "--exe" || arg == "--sysroot" || arg == "--rows") {
+    } else if (arg == "--json") {
+      json = true;
+    } else if (arg == "--exe" || arg == "--sysroot" || arg == "--rows" || arg == "--depth" || arg == "--min-share") {
       if (i + 1 == argc) return usage_error(arg + " needs a value");
       std::string value = argv[++i];
+      char* end = nullptr;
       if (arg == "--exe") debug_options.executable = value;
       if (arg == "--sysroot") debug_options.sysroot = value;
       if (arg == "--rows") report_options.rows = std::strtoul(value.c_str(), nullptr, 10);
+      if (arg == "--depth") {
+        unsigned long depth = std::strtoul(value.c_str(), &end, 10);
+        if (*end || depth < 1 || depth > SummaryOptions::kMaxDepth)
+          return usage_error("--depth takes a number from 1 to " + std::to_string(SummaryOptions::kMaxDepth));
+        summary_options.max_depth = static_cast<uint32_t>(depth);
+      }
+      if (arg == "--min-share") {
+        summary_options.min_percent = std::strtod(value.c_str(), &end);
+        if (value.empty() || *end || !(summary_options.min_percent >= 0 && summary_options.min_percent <= 100))
+          return usage_error("--min-share takes a number from 0 to 100");
+      }
     } else if (arg.starts_with("--")) {
       return usage_error("unknown option " + arg);
     } else {
@@ -86,6 +107,7 @@ int analyze(const std::string& command, int argc, char** argv) {
   }
   size_t expected = command == "report" || command == "evaluate" ? 1 : 2;
   if (args.size() != expected) return usage_error(command + " takes " + std::to_string(expected) + " argument(s)");
+  if (json && command != "report") return usage_error("--json only works with report");
 
   auto last = std::chrono::steady_clock::now();
   auto lap = [&](const char* phase) {
@@ -118,7 +140,9 @@ int analyze(const std::string& command, int argc, char** argv) {
 
   int status = 0;
   if (command == "report") {
-    print_report(analysis, report_options, stdout);
+    Summary summary = summarize(analysis, summary_options);
+    if (json) write_json(summary, stdout);
+    else print_report(summary, report_options, stdout);
   } else if (command == "explain") {
     if (!print_explanation(analysis, args[1], report_options, stdout)) {
       std::fprintf(stderr, "heapwhy: nothing on the heap matches %s\n", args[1].c_str());

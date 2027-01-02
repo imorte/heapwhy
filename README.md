@@ -62,6 +62,7 @@ heapwhy report core.4711
 heapwhy explain core.4711 Session              # what holds the Sessions?
 heapwhy explain core.4711 0xaaab12f28020       # what holds this block?
 heapwhy export core.4711 orders.heapsnapshot   # load it in DevTools > Memory
+heapwhy report --json core.4711 > orders.json  # the report for other programs
 ```
 
 The export is an ordinary `.heapsnapshot` file, the same format Chrome uses for
@@ -73,6 +74,68 @@ Core dumps from crashes work too. If the program wasn't started with
 
 A core dump contains everything the process had in memory, including passwords
 and keys. Reports and exported snapshots only contain names, sizes and addresses.
+
+## JSON
+
+`heapwhy report --json <core>` prints what the report shows as one JSON document.
+Sizes are in bytes. This is [examples/orders.cpp](examples/orders.cpp) again, with
+the lists of sources and types cut short:
+
+```json
+{"format": 1,
+ "heap": {"live_bytes": 33675808, "live_blocks": 80204, "overhead_bytes": 1464880,
+          "freed_bytes": 1719216, "spare_bytes": 11520000, "tracked": true, "debug_info": true},
+ "coverage": {"sources": [{"source": "untyped", "blocks": 3, "bytes": 78584},
+                          {"source": "allocator", "blocks": 80201, "bytes": 33597224}],
+              "cross_checked": 20000, "cross_agreed": 20000, "distrusted_sites": 0,
+              "pool_blocks": 0, "pool_bytes": 0},
+ "types": [{"name": "Order[]", "blocks": 20000, "own": 30720000, "retained": 30720000}],
+ "tree":
+ {"name": "(root)", "kind": "root", "objects": 1, "own": 0, "retained": 33675808, "children": [
+  {"name": "local service in main", "kind": "local", "objects": 1, "own": 0, "retained": 33597224, "children": [
+   {"name": "std::_Hash_node<std::pair<int const, std::shared_ptr<Session>>, false>", "kind": "type",
+    "field": ".sessions", "objects": 20000, "own": 640000, "retained": 33420000, "children": [
+    {"name": "std::_Sp_counted_ptr_inplace<Session>", "kind": "type",
+     "field": ".second", "objects": 20000, "own": 1440000, "retained": 32780000, "children": [
+     {"name": "Order[]", "kind": "type", "field": ".history", "objects": 20000, "own": 30720000, "retained": 30720000},
+     {"name": "char[]", "kind": "type", "field": ".user", "objects": 20000, "own": 620000, "retained": 620000}]}]},
+   {"name": "std::_Hash_node_base*[]", "kind": "type", "field": ".sessions", "objects": 1, "own": 166024, "retained": 166024},
+   {"name": "(other)", "kind": "other", "objects": 200, "own": 11200, "retained": 11200}]},
+  {"name": "data of libstdc++.so.6", "kind": "module_data", "objects": 1, "own": 0, "retained": 73728, "children": [
+   {"name": "(untyped from libstdc++.so.6)", "kind": "untyped", "objects": 1, "own": 73728, "retained": 73728}]},
+  {"name": "(other)", "kind": "other", "objects": 2, "own": 4856, "retained": 4856}]},
+ "leaked": {"blocks": 0, "bytes": 0}}
+```
+
+- `heap`: `overhead_bytes` are malloc headers, padding and tags. `freed_bytes` were
+  freed, but the allocator still has them. `spare_bytes` are unused vector capacity
+  and a part of `live_bytes`. `tracked` tells whether the program ran under
+  `heapwhy run`, and `debug_info` whether any was found.
+- `coverage.sources`: how many blocks got their type from each kind of evidence:
+  `alloc_attribute`, `allocator`, `vtable`, `return_type`, `c_string`, `pointer` and
+  `sibling`. Blocks without a type are under `untyped`. Of `cross_checked` objects
+  both the allocation site and the vtable are known, and for `cross_agreed` of them
+  the two name the same type.
+- `types`: all of them, the biggest `own` size first. `--rows` has no effect here.
+- `tree`: who keeps memory alive. A node stands for all objects with one name that
+  its parent keeps alive. Objects that are kept alive by others of the same name,
+  like the nodes of a list, are in the same node.
+  - `kind` is `root` at the top, `global`, `local`, `stack`, `module_data` or
+    `memory` for the places where references start, `unreachable` for leaked
+    memory, and `type`, `untyped` or `pool` for blocks.
+  - `objects` is the number of variables or blocks in the node.
+  - `field` is the member through which the parent refers to the node. It is
+    missing if there are several, or none with a name.
+  - `shared` is set for blocks that are held from several places, so that no
+    variable owns them alone.
+  - `retained` is always `own` plus what the children retain. To keep that true,
+    whatever is left out is in a child of the kind `other`, with the number of
+    blocks in `objects`: nodes that retain less than 0.1% of the live bytes, and
+    everything below the eighth level. `--min-share <percent>` and `--depth <n>`
+    change the two limits, for the text report as well.
+
+Fields may be added. `format` changes when a program that reads this would get it
+wrong otherwise.
 
 ## Building
 

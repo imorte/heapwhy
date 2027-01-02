@@ -29,6 +29,7 @@ add_library(heapwhy_core STATIC
   src/names.cpp
   src/report.cpp
   src/snapshot.cpp
+  src/summary.cpp
   src/typing.cpp)
 target_include_directories(heapwhy_core PUBLIC src)
 target_compile_options(heapwhy_core PUBLIC -Wall -Wextra)
