@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Builds zoo.cpp in many configurations, dumps its core and checks the result.
-layouts.cpp does the same for heaps that are laid out in unusual ways.
+layouts.cpp does the same for heaps that are laid out in unusual ways, and
+pools.cpp for blocks in which the program places objects of its own.
 
 Every configuration runs in its own directory, so they can run in parallel.
 Configurations that need a compiler or emulator that isn't installed are skipped,
@@ -39,6 +40,11 @@ EXPECTED = {
 }
 LEAKED = 50
 EXPECTED_LAYOUTS = {"Small": 60_000 + 7, "FromThread": 1000, "double[]": 40}
+# What is not a pool in pools.cpp, although pointers lead into the middle of it.
+EXPECTED_BESIDE_POOLS = {"Row[]": 2, "Row*[]": 2, "double[]": 1, "Packet": 1, "Scratch": 1}
+# These only exist inside of pools. A block with such a name is a pool that got
+# the type of the first object in it.
+POOLED = ("Particle", "Sample", "Label", "Shape", "Circle", "Link", "int")
 
 
 def run(cmd, **kw):
@@ -168,6 +174,47 @@ def check_layouts(cfg, heapwhy, keep, round):
     return name, problems
 
 
+def check_pools(cfg, heapwhy, keep, round):
+    tracked = cfg[3]
+    name = "pools-" + config_name(cfg) + (f"#{round}" if round else "")
+    tmp = fresh_directory(keep, name)
+    exe, core = build(cfg, tmp, "pools")
+    snap_path = os.path.join(tmp, "pools.heapsnapshot")
+    run([heapwhy, "export", "--exe", exe, core, snap_path])
+    open(os.path.join(tmp, "report.txt"), "w").write(run([heapwhy, "report", "--exe", exe, "--rows", "60", core]).stdout)
+    s = Snapshot(snap_path)
+    counts = collections.Counter(s.names)
+    expected = dict(EXPECTED_BESIDE_POOLS)
+    for t in POOLED:
+        expected[t] = expected[t + "[]"] = 0
+    # The fourth chunk of particles has one of them in it, and nothing but the
+    # place it was allocated at tells such a chunk from an array.
+    expected["Particle[]"] = 0 if tracked else 1
+    problems = [f"{t}: {counts[t]} blocks instead of {want}" for t, want in expected.items() if counts[t] != want]
+
+    pools = [v for v, n in enumerate(s.names) if n.startswith("(pool")]
+    def chunks(size):  # without the runtime only the rounded size is known
+        return [v for v in pools if size <= s.sizes[v] < size + 32]
+    particles, mixed = chunks(16000), chunks(255 * 32)
+    others = sum(s.sizes[v] for v in pools if v not in particles + mixed)
+    if len(particles) != 4 - expected["Particle[]"]:
+        problems.append(f"{len(particles)} pools of particles instead of {4 - expected['Particle[]']}")
+    if len(mixed) != 10:
+        problems.append(f"{len(mixed)} pools of mixed objects instead of 10")
+    if tracked and {s.names[v] for v in particles + mixed} != {"(pool from Arena::grow)"}:
+        problems.append(f"pools are called {sorted({s.names[v] for v in particles + mixed})}")
+    if others < 1000 * 100 * 4 + 10 * 8:
+        problems.append(f"the pools of std::pmr have only {others} bytes")
+
+    # References that lead out of a pool: every label has a string.
+    text = sum(s.retained(v) - s.sizes[v] for v in mixed)
+    if text < 600 * 30:
+        problems.append(f"the pools of mixed objects retain only {text} bytes of text")
+    if tracked and s.leaked():
+        problems.append(f"{s.leaked().total()} leaked blocks: {s.leaked().most_common(4)}")
+    return name, problems
+
+
 def check(cfg, heapwhy, keep, round):
     compiler, arch, opt, tracked = cfg
     name = config_name(cfg) + (f"#{round}" if round else "")
@@ -224,7 +271,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--heapwhy", default="/build/rel/heapwhy")
     ap.add_argument("--keep", default="/tmp/heapwhy-e2e")
-    ap.add_argument("--only", default="", help="substring of the configuration name")
+    ap.add_argument("--only", default="", help="substring of the names that are printed")
     ap.add_argument("--plain", action="store_true", help="also test without the runtime")
     ap.add_argument("--repeat", type=int, default=1, help="address space layout differs from run to run")
     ap.add_argument("--all", action="store_true", default=os.environ.get("HEAPWHY_E2E_ALL") == "1",
@@ -235,18 +282,19 @@ def main():
     args.heapwhy, args.keep = os.path.abspath(args.heapwhy), os.path.abspath(args.keep)
     configs = [(c, a, o, t) for c in ("clang", "gcc") for a in ("x86_64", "aarch64") for o in ("-O0", "-O2")
                for t in ((True, False) if args.plain else (True,))]
-    configs = [c for c in configs if args.only in config_name(c)]
     if not args.all:
         for c in configs:
             if missing := missing_tools(c):
                 print(f"skip  {config_name(c)}: no {', '.join(missing)}")
         configs = [c for c in configs if not missing_tools(c)]
+    # The compiler makes no difference to where blocks are.
+    configs = ([(f, c) for f in (check, check_pools) for c in configs] +
+               [(check_layouts, c) for c in configs if c[0] == "gcc" and c[2] == "-O2"])
+    prefix = {check: "", check_pools: "pools-", check_layouts: "layouts-"}
+    configs = [(f, c, r) for f, c in configs if args.only in prefix[f] + config_name(c) for r in range(args.repeat)]
     if not configs:
         print("nothing to test")
         return 1
-    # The compiler makes no difference to where blocks are.
-    configs = ([(check, c, r) for c in configs for r in range(args.repeat)] +
-               [(check_layouts, c, r) for c in configs if c[0] == "gcc" and c[2] == "-O2" for r in range(args.repeat)])
     failed = 0
     with concurrent.futures.ThreadPoolExecutor(args.j) as pool:
         futures = {pool.submit(f, c, args.heapwhy, args.keep, r): f"{f.__name__} {config_name(c)}" for f, c, r in configs}

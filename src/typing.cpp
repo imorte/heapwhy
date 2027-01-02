@@ -1,7 +1,9 @@
 #include "typing.h"
 
 #include <algorithm>
+#include <set>
 #include <string_view>
+#include <utility>
 
 #include "names.h"
 
@@ -12,6 +14,20 @@ namespace {
 // anything longer is almost certainly raw storage.
 constexpr size_t kMaxSlots = 4096;
 constexpr int kMaxDepth = 64;
+// malloc returns a little more than it was asked for, but less than this. A
+// block with a mapping of its own reaches up to the end of the last page, and
+// pages have up to 64 KiB.
+constexpr uint64_t kMaxSlack = 64;
+constexpr uint64_t kMaxMappedSlack = 64 << 10;
+
+uint64_t max_slack(const HeapBlock& b) { return b.mapped ? kMaxMappedSlack : kMaxSlack; }
+
+// What pointers say about the extent of a block.
+enum Hint : uint8_t {
+  kSpanned = 1,  // a container of these elements has the whole block as its buffer
+  kShared = 2,   // the buffer of a container is only a part of the block
+  kForeign = 4,  // a pointer leads to something that the type does not explain
+};
 
 bool in_std(std::string_view name) {
   return name.starts_with("std::") || name.starts_with("__gnu_cxx::");
@@ -105,15 +121,19 @@ uint32_t Typing::label(const std::string& text) {
 void Typing::run() {
   sites_.emplace_back();  // unknown site
   distrusted_.push_back(false);
-  // A wrong type at one site can make others look wrong, hence more than one
+  // A wrong type in one place can make others look wrong, hence more than one
   // round, but it settles quickly.
   infer();
-  for (int round = 0; round < 4 && find_contradictions(); ++round) infer();
+  for (int round = 0; round < 6 && find_contradictions(); ++round) infer();
 
   for (size_t i = 0; i < blocks_.size(); ++i) {
     size_t o = static_cast<size_t>(blocks_[i].origin);
     stats_.blocks[o]++;
     stats_.bytes[o] += heap_.blocks[i].size;
+    if (blocks_[i].pool) {
+      stats_.pool_blocks++;
+      stats_.pool_bytes += heap_.blocks[i].size;
+    }
   }
   stats_.distrusted_sites = static_cast<uint64_t>(std::count(distrusted_.begin(), distrusted_.end(), true));
 }
@@ -121,7 +141,7 @@ void Typing::run() {
 // From solid evidence to heuristics. Each step only touches blocks that are
 // still untyped, and what it finds may lead to further blocks.
 void Typing::infer() {
-  std::fill(blocks_.begin(), blocks_.end(), BlockType{});
+  for (BlockType& b : blocks_) b = BlockType{.pool = b.pool};
   stats_ = {};
   seed();
   for (const Global& g : debug_.globals()) visit_region(g.addr, g.type, 1);
@@ -149,6 +169,7 @@ void Typing::seed() {
       blocks_[i].site = it->second;
       if (!distrusted_[it->second]) site = &sites_[it->second];
     }
+    if (blocks_[i].pool) continue;
 
     TypeId dynamic = kNoType;
     if (auto vptr = core_.read<uint64_t>(b.addr); vptr && b.size >= 8) dynamic = debug_.vtable_type(*vptr);
@@ -187,6 +208,8 @@ void Typing::adopt_siblings() {
   constexpr TypeId kMixed = UINT32_MAX;
   std::vector<TypeId> type_of(sites_.size(), kNoType);
   for (const BlockType& b : blocks_) {
+    // The first object in a pool says nothing about the pool next to it.
+    if (b.pool) type_of[b.site] = kMixed;
     if (b.type == kNoType || !sites_[b.site].operator_new || distrusted_[b.site]) continue;
     TypeId& t = type_of[b.site];
     t = t == kNoType || t == b.type ? b.type : kMixed;
@@ -216,6 +239,7 @@ uint64_t Typing::array_count(const HeapBlock& b, uint64_t element_size) const {
 bool Typing::assign(size_t i, TypeId type, Origin origin, bool array_new) {
   const HeapBlock& b = heap_.blocks[i];
   const Type& t = debug_.type(type);
+  if (blocks_[i].pool) return false;
   if (t.kind == Kind::Unknown || t.kind == Kind::Void || t.kind == Kind::Function) return false;
   uint64_t size = t.size;
   // A class known only by the name of its vtable has no size.
@@ -232,8 +256,10 @@ bool Typing::assign(size_t i, TypeId type, Origin origin, bool array_new) {
   uint64_t counted = array_new ? array_count(b, size) : 0;
   if (counted) out.header = 8;
   out.count = counted ? counted : b.size / size;
-  // One object followed by extra room, e.g. a flexible array member.
-  if (b.exact && !counted && b.size % size != 0 && t.kind == Kind::Struct) out.count = 1;
+  // One object followed by extra room. A struct with a flexible array member is
+  // followed by that array, and never by more of itself.
+  if (!counted && t.kind == Kind::Struct && ((b.exact && b.size % size != 0) || flexible_member(type)))
+    out.count = 1;
   // A vtable proves the first element only.
   if (origin == Origin::Vtable) out.count = 1;
   out.live_from = 0;
@@ -260,38 +286,84 @@ bool Typing::compatible(TypeId allocated, TypeId pointee, int depth) {
   return false;
 }
 
+// Calls `fn` for every declared pointer in `count` objects of `type` at `addr`,
+// with its slot, its address and its value.
+template <typename Fn>
+void Typing::each_pointer_in(uint64_t addr, TypeId type, uint64_t count, Fn&& fn) {
+  const std::vector<Slot>& layout = slots(type);
+  uint64_t stride = debug_.type(type).size;
+  for (uint64_t k = 0; k < count && !layout.empty(); ++k) {
+    for (const Slot& s : layout) {
+      if (s.pointee == kNoType) continue;
+      uint64_t at = addr + k * stride + s.offset;
+      if (auto target = core_.read<uint64_t>(at)) fn(s, at, *target);
+    }
+  }
+}
+
+// The same for all globals and for the part of every block that is in use.
+template <typename Fn>
+void Typing::each_pointer(Fn&& fn) {
+  for (const Global& g : debug_.globals()) each_pointer_in(g.addr, g.type, 1, fn);
+  for (size_t i = 0; i < blocks_.size(); ++i)
+    if (const BlockType& b = blocks_[i]; b.type != kNoType)
+      each_pointer_in(heap_.blocks[i].addr + b.header + b.live_from * debug_.type(b.type).size, b.type,
+                      b.live_to - b.live_from, fn);
+}
+
+// Looks at every pointer again, now that the blocks have types, for types that
+// cannot be right. Returns whether there were any; inference then starts over
+// without what led to them.
+//
 // Compilers merge functions that compile to the same code, for example
 // allocator<double>::allocate and allocator<Foo*>::allocate. Debug info then
 // describes only one of them, and every block allocated there appears to have
 // that type. GCC does not even leave a trace in the symbol table, but the
-// pointers that lead to those blocks disagree. Returns whether any more sites
-// had to be crossed out.
+// pointers that lead to those blocks disagree.
+//
+// Pointers into the middle of a block show whether it is a memory pool; see
+// find_pools.
 bool Typing::find_contradictions() {
   struct Votes {
     uint64_t agree = 0, disagree = 0;
   };
   std::vector<Votes> votes(sites_.size());
-  auto inspect = [&](uint64_t addr, TypeId type, uint64_t count) {
-    const std::vector<Slot>& layout = slots(type);
-    uint64_t stride = debug_.type(type).size;
-    for (uint64_t k = 0; k < count && !layout.empty(); ++k) {
-      for (const Slot& s : layout) {
-        if (s.pointee == kNoType) continue;
-        auto target = core_.read<uint64_t>(addr + k * stride + s.offset);
-        int64_t found = target ? heap_.find(*target) : -1;
-        if (found < 0) continue;
-        size_t i = static_cast<size_t>(found);
-        const BlockType& b = blocks_[i];
-        bool from_site = b.origin == Origin::AllocAttribute || b.origin == Origin::Allocator || b.origin == Origin::ReturnType;
-        if (!from_site || *target != heap_.blocks[i].addr + b.header) continue;
-        (compatible(b.type, s.pointee) ? votes[b.site].agree : votes[b.site].disagree)++;
-      }
+  std::vector<uint8_t> hints(blocks_.size(), 0);
+  bool voting = true;
+  auto buffer = [&](const Span& s) {
+    int64_t found = heap_.find(s.first);
+    if (found < 0) return;
+    size_t i = static_cast<size_t>(found);
+    const HeapBlock& b = heap_.blocks[i];
+    // What does not fit is left over from a buffer that was here before.
+    if (s.limit <= s.first || s.limit > b.addr + b.size) return;
+    bool whole = s.first == b.addr && s.limit - s.first + max_slack(b) > b.size;
+    if (!whole && informative(s.element)) hints[i] |= kShared;
+    if (whole && s.element == blocks_[i].type) hints[i] |= kSpanned;
+  };
+  auto pointer = [&](const Slot& s, uint64_t at, uint64_t target) {
+    if (s.buffer != Buffer::None) each_buffer(s.buffer, at, s.pointee, buffer);
+    int64_t found = heap_.find(target);
+    if (found < 0) return;
+    size_t i = static_cast<size_t>(found);
+    const BlockType& b = blocks_[i];
+    uint64_t offset = target - heap_.blocks[i].addr;
+    if (offset == b.header) {
+      bool from_site = b.origin == Origin::AllocAttribute || b.origin == Origin::Allocator || b.origin == Origin::ReturnType;
+      if (from_site && voting) (compatible(b.type, s.pointee) ? votes[b.site].agree : votes[b.site].disagree)++;
+    } else if (first_object_only(i) && !explains(i, offset, s.pointee)) {
+      hints[i] |= kForeign;
     }
   };
-  for (const Global& g : debug_.globals()) inspect(g.addr, g.type, 1);
-  for (size_t i = 0; i < blocks_.size(); ++i)
-    if (const BlockType& b = blocks_[i]; b.type != kNoType)
-      inspect(heap_.blocks[i].addr + b.header + b.live_from * debug_.type(b.type).size, b.type, b.live_to - b.live_from);
+  each_pointer(pointer);
+  // A local variable is too often dead to count against an allocation site, but
+  // pools that live as long as one function have nothing else that refers to them.
+  voting = false;
+  for (const Local& l : debug_.locals()) {
+    const Type& t = debug_.type(l.type);
+    if (!l.in_register) each_pointer_in(l.addr, l.type, 1, pointer);
+    else if (t.kind == Kind::Pointer) pointer({0, 0, t.elem, Strength::Guess, Buffer::None}, 0, l.value);
+  }
 
   bool any = false;
   for (size_t i = 0; i < votes.size(); ++i) {
@@ -299,7 +371,9 @@ bool Typing::find_contradictions() {
     if (votes[i].disagree * 10 < std::max<uint64_t>(votes[i].agree, 1)) continue;
     distrusted_[i] = any = true;
   }
-  return any;
+  // Pools come second: what a block with a wrong type points to must not count
+  // against other blocks.
+  return any || find_pools(hints);
 }
 
 // ---- Layouts -------------------------------------------------------------
@@ -468,7 +542,7 @@ void Typing::visit_pointer(const Slot& slot, uint64_t target) {
   if (found < 0) return;
   size_t i = static_cast<size_t>(found);
   const HeapBlock& b = heap_.blocks[i];
-  if (blocks_[i].type != kNoType) return;
+  if (blocks_[i].type != kNoType || blocks_[i].pool) return;
   const Type& t = debug_.type(slot.pointee);
   // The result of `new T[n]` points behind the element count.
   bool counted = target == b.addr + 8 && t.kind == Kind::Struct && array_count(b, t.size) > 0;
@@ -505,32 +579,168 @@ void Typing::set_live(uint64_t first, uint64_t from, uint64_t to, TypeId element
   if (!b.visited) work_.push_back(static_cast<uint32_t>(i));
 }
 
-void Typing::bound_buffer(Buffer kind, uint64_t at, TypeId pointee) {
+// Calls `fn` for every buffer of the container whose first pointer is at `at`.
+template <typename Fn>
+void Typing::each_buffer(Buffer kind, uint64_t at, TypeId pointee, Fn&& fn) {
   auto word = [&](uint64_t index) { return core_.read<uint64_t>(at + 8 * index).value_or(0); };
   if (kind == Buffer::Vector) {
     // begin, end, end of storage
     uint64_t begin = word(0), end = word(1), limit = word(2);
-    if (!begin || end < begin || limit < end) return;
-    int64_t found = heap_.find(begin);
-    if (found >= 0 && !blocks_[static_cast<size_t>(found)].bounded) stats_.spare_bytes += limit - end;
-    set_live(begin, begin, end, pointee);
+    if (begin && begin <= end && end <= limit) fn(Span{begin, begin, end, limit, pointee});
     return;
   }
   // map, map size, then two iterators: { cur, first, last, node }. The map holds
   // pointers to buffers, and those from start.node to finish.node are in use.
-  uint64_t map = word(0), start_cur = word(2), start_node = word(5), finish_cur = word(6), finish_node = word(9);
+  uint64_t map = word(0), map_size = word(1), start_cur = word(2), start_node = word(5), finish_cur = word(6), finish_node = word(9);
   TypeId element = debug_.type(pointee).elem;
   if (!map || start_node < map || finish_node < start_node || finish_node - start_node > (1ull << 32)) return;
-  set_live(map, start_node, finish_node + 8, pointee);
+  fn(Span{map, start_node, finish_node + 8, map + 8 * map_size, pointee});
   for (uint64_t node = start_node; node <= finish_node; node += 8) {
     uint64_t first = core_.read<uint64_t>(node).value_or(0);
     uint64_t size = debug_.type(element).size;
     if (!first || !size) return;
     // libstdc++ uses 512-byte buffers, or one element if it is bigger.
     uint64_t end = first + (size < 512 ? 512 / size * size : size);
-    visit_pointer({0, 0, element, Strength::Owning, Buffer::None}, first);
-    set_live(first, node == start_node ? start_cur : first, node == finish_node ? finish_cur : end, element);
+    fn(Span{first, node == start_node ? start_cur : first, node == finish_node ? finish_cur : end, end, element});
   }
+}
+
+void Typing::bound_buffer(Buffer kind, uint64_t at, TypeId pointee) {
+  each_buffer(kind, at, pointee, [&](const Span& s) {
+    if (kind == Buffer::Vector) {
+      int64_t found = heap_.find(s.first);
+      if (found >= 0 && !blocks_[static_cast<size_t>(found)].bounded) stats_.spare_bytes += s.limit - s.to;
+    } else if (s.element != pointee) {
+      // Nothing but the map says what the other buffers of a deque hold.
+      visit_pointer({0, 0, s.element, Strength::Owning, Buffer::None}, s.first);
+    }
+    set_live(s.first, s.from, s.to, s.element);
+  });
+}
+
+// ---- Memory pools --------------------------------------------------------
+
+// A program that places objects of its own in a block, as memory pools and
+// arenas do, puts the first of them where the block starts. A pointer to that
+// object then looks like a pointer to the block, and the block like an array of
+// such objects, so that everything behind the first one is read as something
+// that it is not.
+//
+// Other pointers into the block tell: one that leads to a place where the
+// supposed type has nothing of that kind, or a container whose buffer is only a
+// part of the block. Such a block loses its type, and is read word by word like
+// other blocks without one. `hints` is what find_contradictions saw for each
+// block. Returns whether any more pools were found.
+bool Typing::find_pools(const std::vector<uint8_t>& hints) {
+  // Without a type there is nothing to take back, but the name is worth having.
+  auto suspect = [&](size_t i) {
+    return blocks_[i].type == kNoType || (first_object_only(i) && !(hints[i] & kSpanned));
+  };
+  bool any = false;
+  for (size_t i = 0; i < blocks_.size(); ++i)
+    if (!blocks_[i].pool && (hints[i] & (kShared | kForeign)) && suspect(i)) blocks_[i].pool = any = true;
+
+  // One call that always asks for the same size gets the same kind of block
+  // every time: these are the other chunks of a pool, including one that has a
+  // single object in it so far.
+  std::set<std::pair<uint32_t, uint64_t>> chunks;
+  auto chunk = [&](size_t i) { return std::pair(blocks_[i].site, heap_.blocks[i].size); };
+  for (size_t i = 0; i < blocks_.size(); ++i)
+    if (blocks_[i].pool && blocks_[i].site && heap_.blocks[i].exact) chunks.insert(chunk(i));
+  for (size_t i = 0; i < blocks_.size() && !chunks.empty(); ++i) {
+    if (blocks_[i].pool || !heap_.blocks[i].exact || !suspect(i) || !chunks.contains(chunk(i))) continue;
+    blocks_[i].pool = any = true;
+  }
+  return any;
+}
+
+// Whether a block has its type from the object at its start alone: nothing
+// says that the rest of it is more of the same.
+bool Typing::first_object_only(size_t i) {
+  const BlockType& b = blocks_[i];
+  // An element count in front of an array proves the array.
+  if (b.type == kNoType || b.header) return false;
+  if (b.origin != Origin::Pointer && b.origin != Origin::Sibling && b.origin != Origin::Vtable) return false;
+  uint64_t size = debug_.type(b.type).size;
+  if (size == 0) return false;
+  if (b.count > 1) return true;
+  // What malloc adds when it rounds a size up is no room for another object.
+  const HeapBlock& block = heap_.blocks[i];
+  return block.size - size >= (block.exact ? 8 : max_slack(block));
+}
+
+// Whether a pointer to `pointee` that leads `offset` bytes into a block agrees
+// with the type of that block.
+bool Typing::explains(size_t i, uint64_t offset, TypeId pointee) {
+  if (!informative(pointee)) return true;
+  const BlockType& b = blocks_[i];
+  const Type& t = debug_.type(b.type);
+  uint64_t typed = b.count * t.size;
+  // A vtable proves the first object, so what disagrees with that is stale.
+  if (offset < typed) return b.origin == Origin::Vtable || holds(b.type, offset % t.size, pointee);
+  // What remains behind an array is smaller than an element.
+  if (b.count > 1) return true;
+  // One past the end, where loops stop.
+  if (offset == typed && compatible(b.type, pointee, 1)) return true;
+  if (const Member* array = flexible_member(b.type); array && offset >= array->offset) {
+    TypeId element = debug_.type(array->type).elem;
+    uint64_t size = debug_.type(element).size;
+    return size == 0 || holds(element, (offset - array->offset) % size, pointee);
+  }
+  return false;
+}
+
+// Whether an object of `type` has, `offset` bytes from its start, something
+// that a pointer to `pointee` may lead to: a member, a base class or an element
+// of that type, or raw storage.
+bool Typing::holds(TypeId type, uint64_t offset, TypeId pointee, int depth) {
+  const Type& t = debug_.type(type);
+  if (depth > 16 || t.size == 0 || t.is_char || t.kind == Kind::Unknown || t.kind == Kind::Union) return true;
+  if (offset == 0 && compatible(type, pointee, 1)) return true;
+  switch (t.kind) {
+    case Kind::Scalar:
+    case Kind::Pointer: {
+      // Numbers and pointers of one size stand in for each other too often to
+      // tell them apart.
+      const Type& p = debug_.type(pointee);
+      return offset == 0 && p.size == t.size && (p.kind == Kind::Scalar || p.kind == Kind::Pointer);
+    }
+    case Kind::Array: {
+      uint64_t size = debug_.type(t.elem).size;
+      return size == 0 || holds(t.elem, offset % size, pointee, depth + 1);
+    }
+    case Kind::Struct: {
+      if (in_std(t.name) && is_storage_for_argument(t.name) && !t.args.empty())
+        return holds(t.args[0], offset, pointee, depth + 1);
+      for (const Member& m : t.members) {
+        const Type& inner = debug_.type(m.type);
+        // An array is also pointed to one past its end.
+        uint64_t end = m.offset + inner.size + (inner.kind == Kind::Array);
+        if (offset >= m.offset && offset < end && holds(m.type, offset - m.offset, pointee, depth + 1)) return true;
+      }
+      return false;
+    }
+    default:
+      return false;
+  }
+}
+
+// Whether a pointer to `pointee` says what is at the place it leads to. Not so
+// for raw storage, and for the links of a container, which also lead to the
+// container itself.
+bool Typing::informative(TypeId pointee) {
+  const Type& t = debug_.type(pointee);
+  if (t.size == 0 || t.is_char) return false;
+  if (t.kind == Kind::Struct) return !is_node_base(t.name) && node_type(pointee) != pointee;
+  return t.kind == Kind::Scalar || t.kind == Kind::Pointer;
+}
+
+// The flexible array member that a struct ends with, if it has one.
+const Member* Typing::flexible_member(TypeId type) {
+  const Type& t = debug_.type(type);
+  if (t.kind != Kind::Struct || t.members.empty()) return nullptr;
+  const Type& last = debug_.type(t.members.back().type);
+  return last.kind == Kind::Array && last.count == 0 ? &t.members.back() : nullptr;
 }
 
 std::string Typing::block_name(size_t i) const {
@@ -542,8 +752,9 @@ std::string Typing::block_name(size_t i) const {
     return name;
   }
   const AllocSite& site = sites_[b.site];
-  if (site.function.empty()) return site.file.empty() ? "(untyped)" : "(untyped from " + site.file + ")";
-  return "(untyped from " + pretty_type_name(site.function) + ")";
+  std::string what = b.pool ? "(pool" : "(untyped";
+  if (site.function.empty()) return what + (site.file.empty() ? ")" : " from " + site.file + ")");
+  return what + " from " + pretty_type_name(site.function) + ")";
 }
 
 }  // namespace heapwhy

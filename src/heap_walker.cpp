@@ -193,6 +193,7 @@ class Walker {
     if (end % kPage || end > hi || end < b->addr + HW_TAG_SIZE) return 0;
     b->chunk_size = end - start;
     b->size = end - b->addr;
+    b->mapped = true;
     bool has_tag = apply_tag(end - HW_TAG_SIZE, b);
     if (tagged) *tagged = has_tag;
     return has_tag || !instrumented_ ? end : 0;

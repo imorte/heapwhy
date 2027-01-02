@@ -58,6 +58,9 @@ struct BlockType {
   uint32_t site = 0;     // index into Typing::sites()
   bool bounded = false;  // the live range was confirmed by the container
   bool visited = false;
+  // A memory pool: the program places objects of its own in the block. It has
+  // no type then, and what is inside of it is not told apart.
+  bool pool = false;
 };
 
 struct TypingStats {
@@ -69,6 +72,8 @@ struct TypingStats {
   uint64_t cross_agreed = 0;
   uint64_t spare_bytes = 0;  // vector capacity beyond its size
   uint64_t distrusted_sites = 0;
+  uint64_t pool_blocks = 0;
+  uint64_t pool_bytes = 0;
 };
 
 // Which evidence to use. Everything by default; less for measurements.
@@ -98,6 +103,12 @@ class Typing {
   void infer();
   void seed();
   bool find_contradictions();
+  bool find_pools(const std::vector<uint8_t>& hints);
+  bool first_object_only(size_t block);
+  bool explains(size_t block, uint64_t offset, TypeId pointee);
+  bool holds(TypeId type, uint64_t offset, TypeId pointee, int depth = 0);
+  bool informative(TypeId pointee);
+  const Member* flexible_member(TypeId type);
   bool compatible(TypeId allocated, TypeId pointee, int depth = 0);
   void adopt_siblings();
   void visit_locals();
@@ -108,6 +119,21 @@ class Typing {
   uint64_t array_count(const HeapBlock& block, uint64_t element_size) const;
   void bound_buffer(Buffer kind, uint64_t slot_addr, TypeId pointee);
   void set_live(uint64_t first, uint64_t from, uint64_t to, TypeId element);
+
+  // Where a container keeps its elements.
+  struct Span {
+    uint64_t first = 0;  // start of the buffer
+    uint64_t from = 0;   // the part of it that is in use
+    uint64_t to = 0;
+    uint64_t limit = 0;  // end of the buffer
+    TypeId element = kNoType;
+  };
+  template <typename Fn>
+  void each_buffer(Buffer kind, uint64_t slot_addr, TypeId pointee, Fn&& fn);
+  template <typename Fn>
+  void each_pointer_in(uint64_t addr, TypeId type, uint64_t count, Fn&& fn);
+  template <typename Fn>
+  void each_pointer(Fn&& fn);
 
   // What the surrounding type says about the pointers inside it.
   enum class Context : uint8_t {
