@@ -41,6 +41,12 @@ EXPECTED = {
     "Twin2": 30,
     "long*[]": 20,
     "Order*[]": 20,
+    "Engine": 10,
+    "Car": 25,
+    "Truck": 15,
+    "Fleet": 5,
+    "Tank": 7,
+    "Trip[]": 25 + 15 + 5,
 }
 LEAKED = 50
 EXPECTED_LAYOUTS = {"Small": 60_000 + 7, "FromThread": 1000, "double[]": 40}

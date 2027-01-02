@@ -286,6 +286,22 @@ bool Typing::compatible(TypeId allocated, TypeId pointee, int depth) {
   return false;
 }
 
+// Is the first thing in an object of `outer` a member of the class `inner`, or
+// an array of them? A base class does not count: an object of a derived class
+// has a vtable of its own.
+bool Typing::starts_with(TypeId outer, TypeId inner, int depth) {
+  if (depth > 16) return false;
+  const Type& t = debug_.type(outer);
+  auto is_inner = [&](TypeId id) { return id == inner || debug_.type(id).name == debug_.type(inner).name; };
+  if (t.kind == Kind::Array) return is_inner(t.elem) || starts_with(t.elem, inner, depth + 1);
+  if (t.kind != Kind::Struct && t.kind != Kind::Union) return false;
+  for (const Member& m : t.members) {
+    if (m.offset != 0) continue;
+    if ((!m.is_base && is_inner(m.type)) || starts_with(m.type, inner, depth + 1)) return true;
+  }
+  return false;
+}
+
 // Calls `fn` for every declared pointer in `count` objects of `type` at `addr`,
 // with its slot, its address and its value.
 template <typename Fn>
@@ -559,7 +575,11 @@ void Typing::visit_pointer(const Slot& slot, uint64_t target) {
   if (found < 0) return;
   size_t i = static_cast<size_t>(found);
   const HeapBlock& b = heap_.blocks[i];
-  if (blocks_[i].type != kNoType || blocks_[i].pool) return;
+  if (blocks_[i].pool) return;
+  // A vtable says what the block starts with, and that may be a member of the
+  // object that the block holds.
+  bool first_member = blocks_[i].origin == Origin::Vtable && target == b.addr && starts_with(slot.pointee, blocks_[i].type);
+  if (blocks_[i].type != kNoType && !first_member) return;
   const Type& t = debug_.type(slot.pointee);
   // The result of `new T[n]` points behind the element count.
   bool counted = target == b.addr + 8 && t.kind == Kind::Struct && array_count(b, t.size) > 0;

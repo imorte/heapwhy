@@ -151,6 +151,7 @@ class Typing {
                std::vector<Slot>* out);
   void add_guesses(uint64_t base, uint64_t size, const std::string& path, std::vector<Slot>* out);
   bool opaque(TypeId id);
+  bool starts_with(TypeId outer, TypeId inner, int depth = 0);
   uint32_t label(const std::string& text);
   TypeId node_type(TypeId container);
 

@@ -40,6 +40,21 @@ struct CRecord { struct CRecord* next; char name[24]; };
 struct Temp { long junk[6]; };
 struct Payload { std::variant<int, std::string, std::unique_ptr<Widget>> value; std::optional<std::string> note; };
 
+// The vtable at the start of these blocks is that of an Engine, which is a
+// member of the object in them. A Tank has one of its own.
+struct Trip { long distance; };
+struct Engine { virtual ~Engine() = default; long power = 0; };
+struct Car { Engine engine; Trip* trips = nullptr; };
+struct Truck : Car { long load = 0; };
+struct Fleet { Engine spare[3]; Trip* log = nullptr; };
+struct Tank : Circle, Engine { long armour = 0; };
+Engine* g_engines[10];
+Car* g_cars[25];
+Truck* g_trucks[15];
+Fleet* g_fleets[5];
+Tank* g_tanks[7];
+Engine* g_tank_engines[7];
+
 // Same size, same code: compilers merge the functions that create these.
 struct Twin1 { long a[3]; };
 struct Twin2 { double b[3]; };
@@ -114,6 +129,11 @@ NOINLINE void fill() {
   for (int i = 0; i < 30; ++i) { g_twins1[i] = clone(Twin1{{i}}); g_twins2[i] = clone(Twin2{{1.0 * i}}); }
   for (int i = 0; i < 20; ++i) { g_pointers.emplace_back(i + 3); g_order_pointers.emplace_back(i + 3); }
   for (int i = 0; i < 70; ++i) hidden::chain = new hidden::Secret{{i}, hidden::chain};
+  for (auto& e : g_engines) e = new Engine;
+  for (auto& c : g_cars) { c = new Car; c->trips = new Trip[3](); }
+  for (auto& t : g_trucks) { t = new Truck; t->trips = new Trip[3](); }
+  for (auto& f : g_fleets) { f = new Fleet; f->log = new Trip[3](); }
+  for (int i = 0; i < 7; ++i) g_tank_engines[i] = g_tanks[i] = new Tank;
 }
 
 NOINLINE void leak() {

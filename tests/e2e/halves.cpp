@@ -48,8 +48,8 @@ struct Boat : Engine {  // a base class
 };
 
 struct Garage {
-  long* log = nullptr;
   Engine spare[3];  // an array
+  long* log = nullptr;
 };
 
 constexpr int kCars = 100, kBoats = 40;
