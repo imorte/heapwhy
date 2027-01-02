@@ -72,6 +72,16 @@ static void test_names() {
   CHECK(member_encoding("_ZNK3Foo3getEv").starts_with("3Foo"));
   CHECK(member_encoding("main").empty());
 
+  CHECK_EQ(allocated_type_name("__new_allocator<Job*>"), "Job*");
+  CHECK_EQ(allocated_type_name("allocator<std::pair<const int, Order> >"), "std::pair<const int,Order>");
+  CHECK_EQ(allocated_type_name("allocator_traits<std::allocator<unsigned long> >"), "unsigned long");
+  CHECK_EQ(allocated_type_name("std::allocator_traits<std::allocator<std::vector<int, std::allocator<int> > > >"),
+           "std::vector<int,std::allocator<int>>");
+  CHECK_EQ(allocated_type_name("allocator"), "");
+  CHECK_EQ(allocated_type_name("Pool<>"), "");
+  CHECK_EQ(allocated_type_name("std::vector<int, std::allocator<int> >"), "");
+  CHECK_EQ(allocated_type_name("allocator_traits<TaggedAllocator<const Token *, 9ul> >"), "");
+
   CHECK(is_allocation_function("_Znwm"));
   CHECK(is_allocation_function("_ZnamSt11align_val_t"));
   CHECK(is_allocation_function("malloc"));

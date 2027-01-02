@@ -88,6 +88,13 @@ static Secret* chain;
 
 NOINLINE Widget* make_widget() { return new Widget; }  // becomes a tail call
 
+// With link-time optimisation the compiler sees that nobody reads some of the
+// variables above. It then removes them, and what they held is leaked for real.
+template <typename... T>
+void keep(T&... variables) {
+  for (void* variable : {static_cast<void*>(&variables)...}) asm volatile("" : : "r"(variable) : "memory");
+}
+
 NOINLINE void fill() {
   for (int i = 0; i < 1000; ++i) g_orders[i] = {i, i * 0.5, "a symbol that needs its own block"};
   for (int i = 0; i < 500; ++i) {
@@ -169,5 +176,8 @@ int main() {
   scrub_stack();
   std::thread t(worker);
   while (g_ready != 1) std::this_thread::yield();
+  keep(g_engines, g_cars, g_trucks, g_fleets, g_tanks, g_tank_engines, g_twins1, g_twins2, g_pointers,
+       g_order_pointers, g_orders, g_sessions, g_recent, g_list, g_shapes, g_matrices, g_widgets, g_config, g_peer,
+       g_jobs, g_queue, g_records, g_callback, g_payloads, g_samples, hidden::chain);
   std::abort();
 }

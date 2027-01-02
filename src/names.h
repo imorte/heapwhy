@@ -35,6 +35,11 @@ std::string_view member_encoding(std::string_view symbol);
 // Is this the linkage name of malloc, operator new or one of their relatives?
 bool is_allocation_function(std::string_view name);
 
+// What a standard allocator allocates, from the name of its class:
+// "allocator_traits<std::allocator<Foo> >" -> "Foo". Empty if the name does
+// not tell, as for an allocator of the program's own.
+std::string allocated_type_name(std::string_view class_name);
+
 // Splits "A, B<C, D>, E" at the top level.
 std::vector<std::string_view> split_template_args(std::string_view args);
 

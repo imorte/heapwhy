@@ -161,8 +161,7 @@ DebugInfo::DebugInfo(const CoreFile& core, const DebugInfoOptions& options)
     : sysroot_(options.sysroot) {
   add_type({});  // kNoType
   load_modules(core, options);
-  for (size_t i = 0; i < globals_.size(); ++i) globals_[i].type = from_die(global_types_[i]);
-  global_types_.clear();
+  name_globals();
   link_vtables();
   std::sort(functions_.begin(), functions_.end(),
             [](const Function& a, const Function& b) { return a.lo < b.lo; });
@@ -387,23 +386,40 @@ void DebugInfo::index_variable(Dwarf_Die* die, const Scope& scope, Dwarf_Addr bi
   if (count == 2 && ops[1].atom == DW_OP_plus_uconst) addr += ops[1].number;
   else if (count != 1) return;
 
-  // Types can only be named once everything is indexed, so remember the DIE.
+  // The rest has to wait until everything is indexed, see name_globals.
   Global g;
   g.addr = addr + bias;
-  auto type_die = attr_die(die, DW_AT_type);
-  auto spec = attr_die(die, DW_AT_specification);
-  if (!spec) spec = attr_die(die, DW_AT_abstract_origin);
-  if (spec && !own) {
-    auto it = die_names_.find(spec->addr);
-    const char* plain = dwarf_diename(&*spec);
-    g.name = it != die_names_.end() ? it->second : plain ? plain : "";
-    if (!type_die) type_die = attr_die(&*spec, DW_AT_type);
-  } else if (own) {
-    g.name = scope.name.empty() ? own : scope.name + "::" + own;
-  }
-  if (g.name.empty() || !type_die) return;
+  if (own) g.name = scope.name.empty() ? own : scope.name + "::" + own;
   globals_.push_back(std::move(g));
-  global_types_.push_back(*type_die);
+  global_dies_.push_back(*die);
+}
+
+// Gives the variables their names and types. Both may be with a declaration
+// that the variable refers to, and the declaration with another one. With
+// link-time optimisation they are in different units, and the one with the
+// addresses may come first.
+void DebugInfo::name_globals() {
+  std::vector<Global> named;
+  for (size_t i = 0; i < globals_.size(); ++i) {
+    Global& g = globals_[i];
+    Dwarf_Die at = global_dies_[i];
+    for (int hops = 0; g.name.empty() && hops < 8; ++hops) {
+      auto next = attr_die(&at, DW_AT_specification);
+      if (!next) next = attr_die(&at, DW_AT_abstract_origin);
+      if (!next) break;
+      at = *next;
+      if (auto it = die_names_.find(at.addr); it != die_names_.end()) g.name = it->second;
+    }
+    if (const char* plain = g.name.empty() ? dwarf_diename(&global_dies_[i]) : nullptr) g.name = plain;
+    Dwarf_Attribute attr;
+    Dwarf_Die type;
+    if (g.name.empty() || !dwarf_formref_die(dwarf_attr_integrate(&global_dies_[i], DW_AT_type, &attr), &type))
+      continue;
+    g.type = from_die(type);
+    named.push_back(std::move(g));
+  }
+  globals_ = std::move(named);
+  global_dies_.clear();
 }
 
 // A vtable symbol encodes its class the same way as the symbols of the member
@@ -905,6 +921,21 @@ const DebugInfo::Function* DebugInfo::function_at(uint64_t pc) const {
   return pc < it->hi ? &*it : nullptr;
 }
 
+// The class of a member function that allocates, such as allocator<T>.
+std::optional<Dwarf_Die> DebugInfo::allocating_class(Dwarf_Die* frame) {
+  // Inlined call -> abstract function -> declaration inside of the class.
+  Dwarf_Die at = *frame;
+  for (int hops = 0; hops < 8; ++hops) {
+    if (auto it = method_class_.find(at.addr); it != method_class_.end())
+      return definition_in_type_unit(&it->second).value_or(it->second);
+    auto next = attr_die(&at, DW_AT_abstract_origin);
+    if (!next) next = attr_die(&at, DW_AT_specification);
+    if (!next) break;
+    at = *next;
+  }
+  return std::nullopt;
+}
+
 // If `frame` is a function whose template arguments name the allocated type,
 // returns that type.
 TypeId DebugInfo::type_from_frame(Dwarf_Die* frame) {
@@ -929,11 +960,7 @@ TypeId DebugInfo::type_from_frame(Dwarf_Die* frame) {
   if (is_allocating_template(base)) {
     args = template_args(&decl);
   } else if (is_allocating_method(base)) {
-    auto cls = method_class_.find(decl.addr);
-    if (cls != method_class_.end()) {
-      Dwarf_Die of = definition_in_type_unit(&cls->second).value_or(cls->second);
-      args = template_args(&of);
-    }
+    if (auto cls = allocating_class(frame)) args = template_args(&*cls);
   }
   if (args.empty()) return kNoType;
   TypeId id = args[0];
@@ -1030,6 +1057,21 @@ AllocSite DebugInfo::resolve(uint64_t return_pc, bool use_attribute) {
     if (site.type == kNoType) {
       for (size_t i = frames.size(); i-- > 0 && site.type == kNoType;) site.type = type_from_frame(&frames[i]);
       if (site.type != kNoType) site.how = SiteKind::Allocator;
+      // allocator<T>::allocate calls __new_allocator<T>::allocate for the same
+      // T. If the two disagree, the compiler merged functions with identical
+      // code before it inlined them, and one of them has the name of another.
+      // The names are compared, since GCC leaves out the template arguments
+      // of some of these classes.
+      std::string allocated;
+      for (Dwarf_Die& frame : frames) {
+        const char* name = inherited_string(&frame, DW_AT_name);
+        auto cls = name && std::string_view(name) == "allocate" ? allocating_class(&frame) : std::nullopt;
+        const char* class_name = cls ? dwarf_diename(&*cls) : nullptr;
+        std::string what = class_name ? allocated_type_name(class_name) : "";
+        if (what.empty()) continue;
+        site.folded = site.folded || (!allocated.empty() && what != allocated);
+        allocated = std::move(what);
+      }
     }
     site.operator_new = callee_name.starts_with("_Zn");
 

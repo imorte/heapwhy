@@ -6,6 +6,7 @@
 
 #include <deque>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -125,6 +126,7 @@ class DebugInfo {
   void index_children(Dwarf_Die* parent, const Scope& scope, Dwarf_Addr bias, bool in_class);
   void index_function(Dwarf_Die* die, Dwarf_Addr bias);
   void index_variable(Dwarf_Die* die, const Scope& scope, Dwarf_Addr bias);
+  void name_globals();
   void link_vtables();
   void find_locals();
   void index_frame(Dwfl_Frame* frame, uint32_t tid);
@@ -138,6 +140,7 @@ class DebugInfo {
   std::vector<TypeId> template_args(Dwarf_Die* die);
   const Function* function_at(uint64_t pc) const;
   TypeId type_from_frame(Dwarf_Die* frame);
+  std::optional<Dwarf_Die> allocating_class(Dwarf_Die* frame);
 
   Dwfl* dwfl_ = nullptr;
   Dwfl_Callbacks callbacks_{};
@@ -153,7 +156,7 @@ class DebugInfo {
   std::unordered_set<uint64_t> folded_;  // entry points shared by several functions
   std::vector<Global> globals_;
   std::vector<Local> locals_;
-  std::vector<Dwarf_Die> global_types_;  // parallel to globals_ while loading
+  std::vector<Dwarf_Die> global_dies_;  // parallel to globals_ while loading
   std::vector<VtableRange> vtables_;
 
   // DIEs are identified by the address of their encoding, which is unique

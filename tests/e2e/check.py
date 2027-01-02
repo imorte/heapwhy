@@ -120,7 +120,16 @@ def missing_tools(cfg):
     need = ["clang", "clang++"] if compiler == "clang" else [] if cross else ["gcc", "g++"]
     if cross:
         need += [f"{arch}-linux-gnu-gcc", f"{arch}-linux-gnu-g++", f"qemu-{arch}"]
-    return [tool for tool in need if not shutil.which(tool)]
+    missing = [tool for tool in need if not shutil.which(tool)]
+    if "-fuse-ld=lld" in cfg.flags and not missing and not has_lld():
+        missing.append("lld")
+    return missing
+
+
+@functools.lru_cache
+def has_lld():
+    """clang has a directory of its own for it, so it need not be in the PATH."""
+    return os.path.isabs(run(["clang++", "-print-prog-name=ld.lld"]).stdout.strip())
 
 
 @functools.lru_cache
@@ -372,14 +381,21 @@ def main():
     # Classes in type units, which DWARF 4 and 5 store in different places.
     type_units = [Config(c, a, "-O2", True, (f"-gdwarf-{v}", "-fdebug-types-section"))
                   for c in ("clang", "gcc") for a in ("x86_64", "aarch64") for v in (4, 5)]
+    # Link-time optimisation. The compilers then describe a program in units
+    # that refer to each other, and GCC merges functions with identical code
+    # before it inlines them.
+    lto = [Config(c, a, "-O2", True, flags) for a in ("x86_64", "aarch64") for c, flags in
+           (("gcc", ("-flto",)), ("clang", ("-flto", "-fuse-ld=lld")), ("clang", ("-flto=thin", "-fuse-ld=lld")))]
     if not args.all:
         for c in configs:
             if missing := missing_tools(c):
                 print(f"skip  {config_name(c)}: no {', '.join(missing)}")
-        configs = [c for c in configs if not missing_tools(c)]
-        type_units = [c for c in type_units if not missing_tools(c)]
+        for c in lto:
+            if missing := missing_tools(c):
+                print(f"skip  {config_name(c)}: no {', '.join(missing)}")
+        configs, type_units, lto = ([c for c in group if not missing_tools(c)] for group in (configs, type_units, lto))
     # The compiler makes no difference to where blocks are.
-    configs = ([(f, c) for f in (check, check_pools) for c in configs] + [(check, c) for c in type_units] +
+    configs = ([(f, c) for f in (check, check_pools) for c in configs] + [(check, c) for c in type_units + lto] +
                [(check_halves, c) for c in configs if c.opt == "-O2"] +
                [(check_layouts, c) for c in configs if c.compiler == "gcc" and c.opt == "-O2"])
     prefix = {check: "", check_pools: "pools-", check_halves: "halves-", check_layouts: "layouts-"}

@@ -73,6 +73,22 @@ std::string_view template_base(std::string_view name) {
   return name;
 }
 
+std::string allocated_type_name(std::string_view class_name) {
+  for (int depth = 0; depth < 4; ++depth) {
+    std::string_view base = template_base(class_name);
+    size_t open = class_name.find('<', base.size());
+    if (base.size() == class_name.size() || open == std::string_view::npos) break;
+    auto args = split_template_args(class_name.substr(open + 1, class_name.size() - open - 2));
+    if (args.empty()) break;
+    if (size_t colons = base.rfind("::"); colons != std::string_view::npos) base.remove_prefix(colons + 2);
+    if (base == "allocator" || base == "__new_allocator" || base == "new_allocator") return normalize_type_name(args[0]);
+    // Of an allocator that the program wrote itself, only its own members know.
+    if (base != "allocator_traits") break;
+    class_name = args[0];
+  }
+  return "";
+}
+
 std::vector<std::string_view> split_template_args(std::string_view args) {
   std::vector<std::string_view> out;
   int depth = 0;
