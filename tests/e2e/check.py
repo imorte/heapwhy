@@ -8,8 +8,8 @@ Every configuration runs in its own directory, so they can run in parallel.
 Configurations that need a compiler or emulator that isn't installed are skipped,
 unless --all or HEAPWHY_E2E_ALL=1 is given.
 """
-import argparse, collections, concurrent.futures, functools, json, os, platform, re, shutil, struct, subprocess, sys
-import time
+import argparse, collections, concurrent.futures, ctypes, functools, glob, json, os, platform, re, shutil, struct
+import subprocess, sys, time
 
 # What a program is built with. `flags` are further ones for the compiler. The
 # dump is written by the kernel when the program aborts, or by gdb.
@@ -151,6 +151,25 @@ def has_lld():
 
 
 @functools.lru_cache
+def dwp_tool():
+    """The program that packs .dwo files into a .dwp file. Distributions name it after the version of LLVM."""
+    found = [shutil.which("llvm-dwp")] + sorted(glob.glob("/usr/lib/llvm-*/bin/llvm-dwp"), reverse=True)
+    return next((tool for tool in found if tool), None)
+
+
+@functools.lru_cache
+def reads_packages():
+    """libdw reads .dwp files since elfutils 0.191."""
+    version = ctypes.CDLL("libdw.so.1").dwfl_version
+    version.restype = ctypes.c_char_p
+    return tuple(int(n) for n in version(None).decode().split(".")[:2]) >= (0, 191)
+
+
+def split_files(tmp):
+    return sorted(os.path.join(tmp, f) for f in os.listdir(tmp) if f.endswith(".dwo"))
+
+
+@functools.lru_cache
 def clang_major():
     return int(run(["clang++", "-dumpversion"]).stdout.split(".")[0])
 
@@ -165,12 +184,13 @@ def build(cfg, tmp, program="zoo", halves=False):
         cxx = [f"{triple}-g++" if cross else "g++"]
     exe, source = os.path.join(tmp, program), os.path.join(HERE, program + ".cpp")
     cxx += ["-std=c++20", opt, "-pthread", *cfg.flags]
+    # In the directory of the program, where -gsplit-dwarf then puts its files.
     if halves:
         for obj, flags in (("with.o", ["-g"]), ("without.o", ["-DWITHOUT_DEBUG_INFO"])):
-            run(cxx + flags + ["-c", source, "-o", os.path.join(tmp, obj)])
-        run(cxx + [os.path.join(tmp, "with.o"), os.path.join(tmp, "without.o"), "-o", exe])
+            run(cxx + flags + ["-c", source, "-o", os.path.join(tmp, obj)], cwd=tmp)
+        run(cxx + [os.path.join(tmp, "with.o"), os.path.join(tmp, "without.o"), "-o", exe], cwd=tmp)
     else:
-        run(cxx + ["-g", source, "-o", exe])
+        run(cxx + ["-g", source, "-o", exe], cwd=tmp)
     rt = os.path.join(tmp, "libheapwhy_rt.so")
     if compiler == "clang":
         cc = ["clang"] + ([f"--target={triple}"] if cross else [])
@@ -376,13 +396,61 @@ def check_joined(cfg, heapwhy, keep, round):
     return check(cfg, heapwhy, keep, round, joined=True)
 
 
-def check(cfg, heapwhy, keep, round, joined=False):
+def check_packed(cfg, heapwhy, keep, round):
+    return check(cfg, heapwhy, keep, round, packed=True)
+
+
+def check_unread(cfg, heapwhy, keep, round):
+    """Split debug info that cannot be read. heapwhy has to say so, and to go on with what is left."""
+    name = "unread-" + config_name(cfg) + (f"#{round}" if round else "")
+    tmp = fresh_directory(keep, name)
+    exe, core = build(cfg, tmp)
+    files = split_files(tmp)
+    if len(files) != 1:
+        return name, [f"expected one .dwo file, got {os.listdir(tmp)}"]
+    problems = []
+
+    def complains(*want):
+        report = run([heapwhy, "report", "--exe", exe, core])
+        open(os.path.join(tmp, "report.txt"), "w").write(report.stdout)
+        complaint = report.stderr.strip()
+        problems.extend(f"'{w}' is not in what heapwhy says: {complaint}" for w in want if w not in complaint)
+        if len(complaint.splitlines()) != 1:
+            problems.append(f"expected one warning: {complaint}")
+
+    if cfg.compiler == "gcc" and "-fdebug-types-section" in cfg.flags:
+        # The file is there. GCC writes every type into a section of its own, and libdw reads one of them.
+        complains("1 of 1 compilation units", files[0], "-fdebug-types-section", "llvm-dwp" if reads_packages() else "")
+    else:
+        # A file of that name that belongs to something else, and then none.
+        shutil.copy(os.path.join(tmp, "libheapwhy_rt.so"), files[0])
+        complains("1 of 1 compilation units", "another build", files[0])
+        os.remove(files[0])
+        complains("1 of 1 compilation units", "not there", files[0])
+    # The blocks are all there, only most of them have no type.
+    summary = json.loads(run([heapwhy, "report", "--json", "--exe", exe, core]).stdout)
+    heap = summary["heap"]
+    typed = sum(s["blocks"] for s in summary["coverage"]["sources"] if s["source"] != "untyped")
+    if heap["live_bytes"] < 8_000_000 or not 0 < typed < heap["live_blocks"] // 2:
+        problems.append(f"{typed} of {heap['live_blocks']} blocks have a type, in {heap['live_bytes']} bytes")
+    return name, problems
+
+
+def check(cfg, heapwhy, keep, round, joined=False, packed=False):
     compiler, arch, opt, tracked = cfg[:4]
-    name = ("joined-" if joined else "") + config_name(cfg) + (f"#{round}" if round else "")
+    name = ("joined-" if joined else "packed-" if packed else "") + config_name(cfg) + (f"#{round}" if round else "")
     tmp = fresh_directory(keep, name)
     exe, core = build(cfg, tmp)
     if joined:
         join_first_segment(exe, core)
+    if packed:
+        run([dwp_tool(), "-e", exe, "-o", exe + ".dwp"], cwd=tmp, timeout=60)
+        for f in split_files(tmp):
+            os.remove(f)
+        if not reads_packages():
+            complaint = run([heapwhy, "report", "--exe", exe, core]).stderr
+            want = [exe + ".dwp", "elfutils 0.191 or later"]
+            return name, [f"'{w}' is not in what heapwhy says: {complaint}" for w in want if w not in complaint]
     snap_path = os.path.join(tmp, "zoo.heapsnapshot")
     run([heapwhy, "export", "--exe", exe, core, snap_path])
     report = run([heapwhy, "report", "--exe", exe, "--rows", "60", core])
@@ -458,6 +526,18 @@ def main():
     # file starts with it, and with lld it does not. gdb cannot attach to a
     # program that runs in an emulator.
     by_gdb = [Config("clang", HOST, "-O2", True, ("-fuse-ld=lld",), "gdb")]
+    # Debug info in a file of its own for every object, with a stub in the
+    # program. Classes in type units are then in those files as well, and GCC
+    # writes them in a way that takes a .dwp file to read.
+    split = [Config(c, a, "-O2", True, (f"-gdwarf-{v}", "-gsplit-dwarf"))
+             for c in ("clang", "gcc") for a in ("x86_64", "aarch64") for v in (4, 5)]
+    split_types = [Config(c, HOST, "-O2", True, (f"-gdwarf-{v}", "-gsplit-dwarf", "-fdebug-types-section"))
+                   for c in ("clang", "gcc") for v in (4, 5)]
+    # llvm-dwp 22 never comes to an end with the location views that GCC writes
+    # for x86-64 in DWARF 5.
+    packed = [c._replace(flags=c.flags + ("-gno-variable-location-views",))
+              if c.compiler == "gcc" and c.arch == "x86_64" and "-gdwarf-5" in c.flags else c
+              for c in split + split_types]
     if not args.all:
         for c in configs:
             if missing := missing_tools(c):
@@ -465,15 +545,22 @@ def main():
         for c in lto + by_gdb:
             if missing := missing_tools(c):
                 print(f"skip  {config_name(c)}: no {', '.join(missing)}")
-        configs, type_units, lto, by_gdb = ([c for c in group if not missing_tools(c)]
-                                            for group in (configs, type_units, lto, by_gdb))
+        configs, type_units, lto, by_gdb, split, split_types, packed = (
+            [c for c in group if not missing_tools(c)]
+            for group in (configs, type_units, lto, by_gdb, split, split_types, packed))
+        if packed and not dwp_tool():
+            print("skip  packed-*: no llvm-dwp")
+            packed = []
     # The compiler makes no difference to where blocks are.
     configs = ([(f, c) for f in (check, check_pools) for c in configs] + [(check, c) for c in type_units + lto + by_gdb] +
                [(check_halves, c) for c in configs if c.opt == "-O2"] +
                [(check_joined, c) for c in lto if "-fuse-ld=lld" in c.flags] +
-               [(check_layouts, c) for c in configs if c.compiler == "gcc" and c.opt == "-O2"])
+               [(check_layouts, c) for c in configs if c.compiler == "gcc" and c.opt == "-O2"] +
+               [(check, c) for c in split + split_types if c.compiler == "clang" or c in split] +
+               [(check_packed, c) for c in packed] +
+               [(check_unread, c) for c in split + split_types if c.arch == HOST and (c.compiler == "gcc" or c in split)])
     prefix = {check: "", check_pools: "pools-", check_halves: "halves-", check_joined: "joined-",
-              check_layouts: "layouts-"}
+              check_layouts: "layouts-", check_packed: "packed-", check_unread: "unread-"}
     configs = [(f, c, r) for f, c in configs if args.only in prefix[f] + config_name(c) for r in range(args.repeat)]
     if not configs:
         print("nothing to test")

@@ -69,6 +69,11 @@ The export is an ordinary `.heapsnapshot` file, the same format Chrome uses for
 JavaScript. Chrome doesn't have to be on the Linux machine: copy the file to your
 laptop and open it there.
 
+With `-gsplit-dwarf` the debug info is in `.dwo` files. They have to be where
+the compiler wrote them or next to the program, or packed into `<program>.dwp`
+next to the program, which takes elfutils 0.191 or newer. heapwhy tells you how
+many of them it could not read.
+
 Core dumps from crashes work too. If the program wasn't started with
 `heapwhy run`, you still get a report, but more blocks will have no type.
 
@@ -217,6 +222,10 @@ open an issue with the numbers you get.
   only one object in it.
 - If the program replaces `operator new` or links libstdc++ statically, the saved
   addresses are useless. In our test program 72% of blocks still got a type.
+- GCC with `-gsplit-dwarf -fdebug-types-section` writes `.dwo` files that elfutils
+  reads only a part of. heapwhy warns about it, and reads them in full from a
+  `.dwp` file. `llvm-dwp` 22 did not finish on some `.dwo` files that GCC 16 wrote
+  in DWARF 5, though.
 - libc++ works less well than libstdc++ (86% of blocks typed in the same test).
 - `malloc(sizeof(T))` only gets a type if a typed pointer leads to it.
 - Memory held through several raw pointers has no single owner and is listed as

@@ -108,6 +108,9 @@ class DebugInfo {
   };
   const std::vector<ModuleSummary>& modules() const { return modules_; }
 
+  // What went wrong while reading, one sentence each, for the user.
+  std::vector<std::string> warnings() const;
+
  private:
   struct Function {
     uint64_t lo, hi;
@@ -125,6 +128,8 @@ class DebugInfo {
   void load_modules(const CoreFile& core, const DebugInfoOptions& options);
   void load_symbols(Dwfl_Module* mod);
   void index_module(Dwfl_Module* mod);
+  void note_missing_split_unit(Dwfl_Module* mod, Dwarf_Die* stub);
+  void note_package(Dwfl_Module* mod);
   void index_children(Dwarf_Die* parent, const Scope& scope, Dwarf_Addr bias, bool in_class);
   void index_function(Dwarf_Die* die, Dwarf_Addr bias);
   void index_variable(Dwarf_Die* die, const Scope& scope, Dwarf_Addr bias);
@@ -154,6 +159,17 @@ class DebugInfo {
   bool instrumented_ = false;
 
   std::vector<ModuleSummary> modules_;
+  // Compilation units of programs built with -gsplit-dwarf whose debug info,
+  // which is in a .dwo file each, could not be read.
+  struct SplitUnits {
+    size_t units = 0;
+    std::string example;  // one of the files
+  };
+  SplitUnits absent_;     // the file is not there
+  SplitUnits foreign_;    // the file is there, and has something else in it
+  SplitUnits scattered_;  // the file has sections that libdw leaves out
+  size_t units_beside_ = 0;  // all units of the modules that those are from
+  std::string package_;      // the .dwp file next to such a module
   std::vector<HeapRange> module_ranges_;
   std::vector<Dwfl_Module*> module_handles_;  // parallel to module_ranges_
   std::vector<HeapRange> code_ranges_;

@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <stdexcept>
 #include <unordered_set>
@@ -73,8 +74,23 @@ const char* linkage_name(Dwarf_Die* die) {
   return name ? name : inherited_string(die, DW_AT_MIPS_linkage_name);
 }
 
+// The file that DW_AT_decl_file or DW_AT_call_file of a DIE names.
+// dwarf_decl_file does the same for the first, and libdw before 0.191 stops
+// the program when it is asked about a unit in a .dwo file.
+const char* source_file(Dwarf_Die* die, unsigned name) {
+  Dwarf_Attribute attr;
+  Dwarf_Word index;
+  Dwarf_Die cu;
+  Dwarf_Files* files;
+  size_t count;
+  if (dwarf_formudata(dwarf_attr_integrate(die, name, &attr), &index) != 0 ||
+      !dwarf_diecu(die, &cu, nullptr, nullptr) || dwarf_getsrcfiles(&cu, &files, &count) != 0 || index >= count)
+    return nullptr;
+  return dwarf_filesrc(files, index, nullptr, nullptr);
+}
+
 std::string source_position(Dwarf_Die* die) {
-  const char* file = dwarf_decl_file(die);
+  const char* file = source_file(die, DW_AT_decl_file);
   int line = 0;
   dwarf_decl_line(die, &line);
   if (!file) return "?";
@@ -252,6 +268,47 @@ void DebugInfo::load_symbols(Dwfl_Module* mod) {
   }
 }
 
+namespace {
+
+// Where libdw looks for the file that a stub says its debug info is in: from
+// the directory of the program, and then from the one it was compiled in.
+std::vector<std::string> split_files(Dwfl_Module* mod, Dwarf_Die* stub) {
+  Dwarf_Attribute attr;
+  const char* name = dwarf_formstring(dwarf_attr(stub, DW_AT_dwo_name, &attr));
+  if (!name) name = dwarf_formstring(dwarf_attr(stub, DW_AT_GNU_dwo_name, &attr));
+  const char* directory = dwarf_formstring(dwarf_attr(stub, DW_AT_comp_dir, &attr));
+  std::filesystem::path path = name ? name : "?";
+  if (path.is_absolute()) return {path.string()};
+  const char* program = nullptr;
+  const char* separate = nullptr;
+  dwfl_module_info(mod, nullptr, nullptr, nullptr, nullptr, nullptr, &program, &separate);
+  std::vector<std::string> places;
+  if (const char* file = separate ? separate : program)
+    places.push_back((std::filesystem::path(file).parent_path() / path).string());
+  if (directory) places.push_back((directory / path).string());
+  if (places.empty()) places.push_back(path.string());
+  return places;
+}
+
+// With -fdebug-types-section GCC writes every type unit of a .dwo file into a
+// section of its own, all with the same name, as it does for object files,
+// where the linker joins them. Nothing joins those of a .dwo file, and libdw
+// reads the first section of a name.
+bool scattered(Elf* elf) {
+  size_t names = 0, info = 0, types = 0;
+  if (!elf || elf_getshdrstrndx(elf, &names) != 0) return false;
+  for (Elf_Scn* section = nullptr; (section = elf_nextscn(elf, section));) {
+    GElf_Shdr header;
+    const char* name = gelf_getshdr(section, &header) ? elf_strptr(elf, names, header.sh_name) : nullptr;
+    if (!name) continue;
+    info += !std::strcmp(name, ".debug_info.dwo");
+    types += !std::strcmp(name, ".debug_types.dwo");
+  }
+  return info > 1 || types > 1;
+}
+
+}  // namespace
+
 void DebugInfo::index_module(Dwfl_Module* mod) {
   auto index_unit = [&](Dwarf_Die* unit, Dwarf_Addr bias) {
     // In C, and only there, unrelated types may share a name.
@@ -260,22 +317,120 @@ void DebugInfo::index_module(Dwfl_Module* mod) {
     index_children(unit, {"", is_c}, bias, false);
   };
   std::unordered_set<const void*> indexed;
+  std::vector<Dwarf*> files;
+  auto unread = [&] { return absent_.units + foreign_.units + scattered_.units; };
+  size_t units = 0, unread_before = unread();
   Dwarf_Die* cu = nullptr;
   Dwarf_Addr bias = 0;
   while ((cu = dwfl_module_nextcu(mod, cu, &bias))) {
     indexed.insert(cu->addr);
-    index_unit(cu, bias);
+    ++units;
+    // With -gsplit-dwarf the unit in the program is a stub. What it stands
+    // for is in a .dwo file of its own, or with all the others in a .dwp file,
+    // and libdw goes and gets it.
+    uint8_t unit_type = 0;
+    Dwarf_Die split = {};
+    if (dwarf_cu_info(cu->cu, nullptr, &unit_type, nullptr, &split, nullptr, nullptr, nullptr) != 0 ||
+        unit_type != DW_UT_skeleton) {
+      index_unit(cu, bias);
+    } else if (!split.cu || !split.addr) {
+      note_missing_split_unit(mod, cu);
+      index_unit(cu, bias);  // little as it is
+    } else {
+      index_unit(&split, bias);
+      Dwarf* file = dwarf_cu_getdwarf(split.cu);
+      if (std::find(files.begin(), files.end(), file) != files.end()) continue;
+      files.push_back(file);
+      // The unit is there, and its types are not.
+      if (scattered(dwarf_getelf(file)) && scattered_.units++ == 0) {
+        std::error_code ignored;
+        for (const std::string& place : split_files(mod, cu))
+          if (scattered_.example.empty() && std::filesystem::exists(place, ignored)) scattered_.example = place;
+      }
+    }
+  }
+  if (unread() != unread_before) {
+    units_beside_ += units;
+    note_package(mod);
   }
 
   // With -fdebug-types-section a class is defined in a type unit of its own,
   // and the compilation units only declare it. DWARF 4 keeps those units in a
-  // section that the loop above does not go through.
-  Dwarf* dwarf = dwfl_module_getdwarf(mod, &bias);
-  Dwarf_CU* unit = nullptr;
-  Dwarf_Die die;
-  uint8_t unit_type;
-  while (dwarf && dwarf_get_units(dwarf, unit, &unit, nullptr, &unit_type, &die, nullptr) == 0)
-    if (unit_type == DW_UT_type && indexed.insert(die.addr).second) index_unit(&die, bias);
+  // section that the loop above does not go through, and with -gsplit-dwarf
+  // they are in the other files.
+  files.push_back(dwfl_module_getdwarf(mod, &bias));
+  for (Dwarf* file : files) {
+    Dwarf_CU* unit = nullptr;
+    Dwarf_Die die;
+    uint8_t unit_type;
+    while (file && dwarf_get_units(file, unit, &unit, nullptr, &unit_type, &die, nullptr) == 0)
+      if ((unit_type == DW_UT_type || unit_type == DW_UT_split_type) && indexed.insert(die.addr).second)
+        index_unit(&die, bias);
+  }
+}
+
+void DebugInfo::note_missing_split_unit(Dwfl_Module* mod, Dwarf_Die* stub) {
+  std::vector<std::string> places = split_files(mod, stub);
+  SplitUnits* reason = &absent_;
+  std::string example = places.back();
+  for (const std::string& place : places) {
+    int fd = open(place.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) continue;
+    Elf* elf = elf_begin(fd, ELF_C_READ_MMAP, nullptr);
+    reason = scattered(elf) ? &scattered_ : &foreign_;
+    example = place;
+    elf_end(elf);
+    close(fd);
+    break;
+  }
+  if (reason->units++ == 0) reason->example = example;
+}
+
+// The one file that can stand in for all .dwo files of a program. libdw looks
+// for it next to the file with the debug info.
+void DebugInfo::note_package(Dwfl_Module* mod) {
+  const char* program = nullptr;
+  const char* separate = nullptr;
+  dwfl_module_info(mod, nullptr, nullptr, nullptr, nullptr, nullptr, &program, &separate);
+  std::error_code ignored;
+  for (const char* file : {separate, program})
+    if (file && package_.empty() && std::filesystem::exists(std::string(file) + ".dwp", ignored))
+      package_ = std::string(file) + ".dwp";
+}
+
+std::vector<std::string> DebugInfo::warnings() const {
+  std::vector<std::string> out;
+  auto units = [&](const SplitUnits& u) {
+    return std::to_string(u.units) + " of " + std::to_string(units_beside_) + " compilation units";
+  };
+  const char* nothing = "; nothing is known about the types and the functions in them";
+  // libdw reads .dwp files since elfutils 0.191.
+  std::string library = dwfl_version(nullptr);
+  bool reads_packages = std::atof(library.c_str()) >= 0.191;
+  const char* pack = "llvm-dwp -e <program> -o <program>.dwp";
+  if (absent_.units) {
+    std::string package;
+    if (package_.empty() && reads_packages)
+      package = std::string(". One file that packs them, made where the program was built (") + pack +
+                ") and put next to the program, does as well";
+    else if (!package_.empty())
+      package = reads_packages ? ". " + package_ + " does not have them either"
+                               : ". " + package_ + " is there, but it takes elfutils 0.191 or later to read .dwp "
+                                     "files, and this is " + library;
+    out.push_back("the debug info of " + units(absent_) + " is in .dwo files that are not there, for example " +
+                  absent_.example + nothing + package);
+  }
+  if (foreign_.units)
+    out.push_back("the debug info of " + units(foreign_) + " is not in the .dwo file that the program names, for "
+                  "example " + foreign_.example + ", which may be from another build" + nothing);
+  if (scattered_.units)
+    out.push_back("the .dwo files of " + units(scattered_) + ", for example " + scattered_.example +
+                  ", have their types in many sections of the same name, as GCC writes them with "
+                  "-fdebug-types-section, and elfutils reads only the first; little or nothing is known about the "
+                  "types in them" +
+                  (reads_packages ? std::string(". A file that packs them (") + pack + ") is read in full"
+                                  : std::string()));
+  return out;
 }
 
 void DebugInfo::index_children(Dwarf_Die* parent, const Scope& scope, Dwarf_Addr bias,
@@ -1111,13 +1266,7 @@ AllocSite DebugInfo::resolve(uint64_t return_pc, bool use_attribute) {
     } else {
       Dwarf_Die* inner = &frames[shown + 1];
       site.line = static_cast<int>(attr_unsigned(inner, DW_AT_call_line).value_or(0));
-      Dwarf_Die cu;
-      Dwarf_Files* files;
-      size_t count;
-      auto index = attr_unsigned(inner, DW_AT_call_file);
-      if (index && dwarf_diecu(inner, &cu, nullptr, nullptr) &&
-          dwarf_getsrcfiles(&cu, &files, &count) == 0 && *index < count)
-        if (const char* file = dwarf_filesrc(files, *index, nullptr, nullptr)) site.file = file;
+      if (const char* file = source_file(inner, DW_AT_call_file)) site.file = file;
     }
   }
 

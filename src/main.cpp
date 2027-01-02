@@ -121,6 +121,7 @@ int analyze(const std::string& command, int argc, char** argv) {
     std::fprintf(stderr, "heapwhy: warning: %s is truncated, results will be incomplete\n", args[0].c_str());
   DebugInfo debug(core, debug_options);
   lap("dwarf");
+  for (const std::string& warning : debug.warnings()) std::fprintf(stderr, "heapwhy: warning: %s\n", warning.c_str());
   Heap heap = walk_glibc_heap(core, debug.module_ranges(), debug.code_ranges(), debug.instrumented());
   lap("heap");
   if (heap.blocks.empty()) {
